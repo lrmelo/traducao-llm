@@ -188,15 +188,100 @@ def validate_protected_tokens(original_text: str, translated_text: str):
         )
 
 
+ENGLISH_SIGNAL_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "can", "for", "from", "has",
+    "have", "if", "in", "into", "is", "less", "more", "not", "of", "on",
+    "or", "our", "several", "that", "the", "their", "them", "these", "this",
+    "to", "unlock", "unlocks", "war", "when", "whose", "will", "with",
+    "your", "yours",
+}
+
+
+def human_text_for_language_check(text: str):
+    text = PROTECTED_TOKEN_RE.sub(" ", text)
+    text = re.sub(r"#[A-Za-z0-9_!]+", " ", text)
+    text = re.sub(r"[_$@{}|\\]", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def normalize_for_untranslated_check(text: str):
+    text = human_text_for_language_check(text).lower()
+    text = re.sub(r"[^a-zÃ¡Ã Ã¢Ã£Ã©ÃªÃ­Ã³Ã´ÃµÃºÃ§0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def looks_like_untranslated_english(original_text: str, translated_text: str):
+    original_normalized = normalize_for_untranslated_check(original_text)
+    translated_normalized = normalize_for_untranslated_check(translated_text)
+
+    if not original_normalized or original_normalized != translated_normalized:
+        return False
+
+    words = re.findall(r"[A-Za-z]+", human_text_for_language_check(original_text).lower())
+    if len(words) < 3:
+        return False
+
+    signal_count = sum(1 for word in words if word in ENGLISH_SIGNAL_WORDS)
+    return signal_count >= 1
+
+
+def find_untranslated_suspects(unique_entries, translations_by_index):
+    suspects = []
+    for unique_index, entry in enumerate(unique_entries):
+        translated_item = translations_by_index.get(unique_index)
+        if not translated_item:
+            continue
+        if looks_like_untranslated_english(entry["text"], translated_item["text"]):
+            suspects.append(
+                {
+                    "unique_index": unique_index,
+                    "line_index": entry["line_index"],
+                    "original": entry["text"],
+                    "translated": translated_item["text"],
+                }
+            )
+    return suspects
+
+
+def save_untranslated_suspect_report(debug_dir: Path, input_file: Path, suspects):
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", input_file.name)
+    path = debug_dir / f"suspeitos_nao_traduzidos_{safe_name}_{stamp}.txt"
+
+    lines = [
+        f"Arquivo: {input_file}",
+        f"Itens suspeitos restantes: {len(suspects)}",
+        "",
+    ]
+
+    for suspect in suspects:
+        lines.extend(
+            [
+                f"Linha: {suspect['line_index'] + 1}",
+                f"Indice unico: {suspect['unique_index']}",
+                f"Original: {suspect['original']}",
+                f"Traducao atual: {suspect['translated']}",
+                "",
+            ]
+        )
+
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def make_chunks(entries, max_chars):
     chunks = []
     current = []
     current_chars = 0
 
     for i, entry in enumerate(entries):
-        masked_text, tokens = protect_text(entry["text"], marker_group=i)
+        item_id = str(entry.get("_translation_id", i))
+        marker_group = int(item_id) if item_id.isdigit() else i
+        masked_text, tokens = protect_text(entry["text"], marker_group=marker_group)
         item = {
-            "id": str(i),
+            "id": item_id,
             "text": masked_text,
             "_original_text": entry["text"],
             "_tokens": tokens,
@@ -313,6 +398,7 @@ def call_ollama(
     debug_dir,
     strict_placeholders,
     glossary_text="",
+    retry_instruction="",
     log_callback=None,
     error_callback=None,
 ):
@@ -353,6 +439,13 @@ GLOSSÁRIO E GUIA DE ESTILO:
 
 {glossary_text}
 """.rstrip()
+    retry_instruction_block = ""
+    if retry_instruction:
+        retry_instruction_block = f"""
+
+INSTRUÇÃO ADICIONAL:
+{retry_instruction}
+""".rstrip()
 
     user_prompt = f"""
 /no_think
@@ -378,6 +471,7 @@ REGRAS CRÍTICAS SOBRE MARCADORES:
 - Marcadores representam variáveis, tags, placeholders, ícones, cores ou comandos do jogo.
 - É obrigatório manter todos os marcadores presentes em cada item.
 {glossary_block}
+{retry_instruction_block}
 
 Entrada:
 {json.dumps({"items": public_batch}, ensure_ascii=False, indent=2)}
@@ -491,6 +585,7 @@ def translate_chunk_with_fallback(
     debug_dir,
     strict_placeholders,
     glossary_text="",
+    retry_instruction="",
     log_callback=None,
     error_callback=None,
     fallback_level=0,
@@ -505,6 +600,7 @@ def translate_chunk_with_fallback(
             debug_dir=debug_dir,
             strict_placeholders=strict_placeholders,
             glossary_text=glossary_text,
+            retry_instruction=retry_instruction,
             log_callback=log_callback,
             error_callback=error_callback,
         )
@@ -540,6 +636,7 @@ def translate_chunk_with_fallback(
                 debug_dir=debug_dir,
                 strict_placeholders=strict_placeholders,
                 glossary_text=glossary_text,
+                retry_instruction=retry_instruction,
                 log_callback=log_callback,
                 error_callback=error_callback,
                 fallback_level=fallback_level + 1,
@@ -553,6 +650,7 @@ def translate_chunk_with_fallback(
                 debug_dir=debug_dir,
                 strict_placeholders=strict_placeholders,
                 glossary_text=glossary_text,
+                retry_instruction=retry_instruction,
                 log_callback=log_callback,
                 error_callback=error_callback,
                 fallback_level=fallback_level + 1,
@@ -606,6 +704,15 @@ def transform_header(lines, target_language):
             new_lines[i] = f"{indent}l_{target_language}:{trailing}"
             break
     return new_lines
+
+
+UNTRANSLATED_RETRY_INSTRUCTION = """
+Alguns itens foram reenviados porque a tradução anterior voltou igual ao inglês original.
+Traduza de fato o texto humano para português brasileiro natural.
+Mantenha nomes próprios, siglas e termos consagrados quando fizer sentido, mas não deixe frases em inglês sem tradução.
+Preserve todos os marcadores §KEEP...§ exatamente como aparecem.
+Responda somente com JSON válido.
+""".strip()
 
 
 def translate_file(
@@ -716,6 +823,63 @@ def translate_file(
             entries_total=len(entries),
             unique_entries_total=len(unique_entries),
         )
+
+    untranslated_suspects = find_untranslated_suspects(unique_entries, translations_by_index)
+    if untranslated_suspects:
+        log_message(
+            f"  Itens possivelmente não traduzidos: {len(untranslated_suspects)}. Reenviando somente esses itens...",
+            log_callback,
+        )
+        suspect_entries = []
+        for suspect in untranslated_suspects:
+            entry = dict(unique_entries[suspect["unique_index"]])
+            entry["_translation_id"] = suspect["unique_index"]
+            suspect_entries.append(entry)
+
+        suspect_chunks = make_chunks(suspect_entries, max_chars=min(max_chars, 1500))
+
+        try:
+            for suspect_chunk_number, suspect_chunk in enumerate(suspect_chunks, start=1):
+                log_message(
+                    f"  Retry seletivo {suspect_chunk_number}/{len(suspect_chunks)} com {len(suspect_chunk)} itens...",
+                    log_callback,
+                )
+                translated_suspect_chunk = translate_chunk_with_fallback(
+                    model=model,
+                    batch=suspect_chunk,
+                    temperature=temperature,
+                    num_ctx=num_ctx,
+                    retries=retries,
+                    debug_dir=debug_dir,
+                    strict_placeholders=strict_placeholders,
+                    glossary_text=glossary_text,
+                    retry_instruction=UNTRANSLATED_RETRY_INSTRUCTION,
+                    log_callback=log_callback,
+                    error_callback=error_callback,
+                )
+                for item in translated_suspect_chunk:
+                    translations_by_index[int(item["id"])] = item
+        except Exception as e:
+            log_message(
+                f"  Retry seletivo falhou: {e}. Mantendo traduções válidas anteriores e gerando relatório.",
+                log_callback,
+            )
+            emit_error(
+                error_callback,
+                phase="selective_retry",
+                message=str(e),
+                input_file=str(input_file),
+            )
+
+        remaining_suspects = find_untranslated_suspects(unique_entries, translations_by_index)
+        if remaining_suspects:
+            report_path = save_untranslated_suspect_report(debug_dir, input_file, remaining_suspects)
+            log_message(
+                f"  Suspeitos restantes após retry seletivo: {len(remaining_suspects)}. Relatório: {report_path}",
+                log_callback,
+            )
+        else:
+            log_message("  Retry seletivo resolveu todos os itens suspeitos.", log_callback)
 
     translations = [
         translations_by_index[entry_to_unique_index[i]]

@@ -1513,7 +1513,19 @@ Isso melhora:
 
 A estrutura final do arquivo não muda. Todas as linhas originais continuam existindo na saída.
 
-### 26.2. Glossário opcional
+### 26.2. Retry seletivo de textos aparentemente não traduzidos
+
+Depois da tradução normal, o script procura itens que voltaram iguais ao original e parecem ser frases em inglês. Textos curtos, nomes próprios prováveis e trechos quase só técnicos não são tratados como erro automaticamente.
+
+Quando encontra suspeitos, ele reenvia somente esses itens para o Ollama com uma instrução mais direta para traduzir o texto humano. Se ainda sobrarem suspeitos depois desse retry seletivo, o processo continua e gera um relatório em:
+
+```text
+.ollama_debug\suspeitos_nao_traduzidos_*.txt
+```
+
+Esse relatório serve para revisão manual focada, sem precisar procurar no arquivo inteiro.
+
+### 26.3. Glossário opcional
 
 Para melhorar a qualidade, crie ou edite um arquivo de glossário em `.txt`. O projeto inclui um exemplo:
 
