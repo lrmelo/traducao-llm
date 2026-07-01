@@ -1,0 +1,31 @@
+# Glossario opcional para translate_yml_ollama_v3.py
+# Use uma regra por linha. O modelo recebe este arquivo como guia de estilo.
+# Edite conforme o mod/jogo. Linhas iniciadas com # servem como anotacao.
+
+vassal = vassalo
+liege = suserano
+realm = reino
+county = condado
+duchy = ducado
+kingdom = reino
+empire = imperio
+faith = fe
+piety = piedade
+prestige = prestigio
+development = desenvolvimento
+claim = reivindicacao
+casus belli = casus belli
+heritage = heranca
+culture = cultura
+faction = faccao
+war = guerra
+raiding = saque
+holding = propriedade
+building = construcao
+
+Estilo:
+- Use portugues brasileiro natural.
+- Evite traduzir nomes proprios de culturas, dinastias, regioes e titulos quando soarem como identificadores historicos.
+- Para textos de jogo, prefira frases curtas e claras.
+- Preserve o tom medieval/fantasia quando o texto for narrativo.
+- Evite traducoes literais que soem artificiais em portugues.

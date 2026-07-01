@@ -1,0 +1,820 @@
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.request
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+HEADER_RE = re.compile(r'^(\s*)l_[A-Za-z0-9_]+:(\s*)$')
+
+# Tokens que NUNCA devem ser traduzidos/removidos.
+# Cobre padrões comuns de arquivos de localização Paradox/CK3:
+# [culture|E], [ROOT.Char.GetName], [GetGeographicalRegion('world_india').GetName]
+# $variable$, #bold, #weak, #!, @icon!, \n, \t, {0}, {VALUE}
+PROTECTED_TOKEN_RE = re.compile(
+    r"""
+    (\[[^\[\]\r\n]+\])      |  # [qualquer_coisa_sem_quebra]
+    (\$[^$\r\n]+\$)          |  # $variavel$
+    (@[A-Za-z0-9_]+!)         |  # @icon!
+    (\#[A-Za-z0-9_]+|\#!)    |  # #bold, #weak, #P, #!, etc.
+    (\\[nrt])                 |  # \n, \r, \t literais
+    (\{[^{}\r\n]+\})            # {0}, {VALUE}, {qualquer_coisa}
+    """,
+    re.VERBOSE,
+)
+
+MASK_RE = re.compile(r"\u00a7KEEP\d{3,8}\u00a7")
+
+
+def has_utf8_bom(path: Path) -> bool:
+    with path.open("rb") as f:
+        return f.read(3) == b"\xef\xbb\xbf"
+
+
+def read_text_preserve_bom(path: Path):
+    bom = has_utf8_bom(path)
+    encoding = "utf-8-sig" if bom else "utf-8"
+    return path.read_text(encoding=encoding), bom
+
+
+def write_text_preserve_bom(path: Path, text: str, bom: bool):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoding = "utf-8-sig" if bom else "utf-8"
+    path.write_text(text, encoding=encoding)
+
+
+def find_value_span(line: str):
+    """
+    Encontra o texto entre aspas em linhas do tipo:
+    chave:0 "Texto humano"
+    chave: "Texto humano"
+    chave:1 "Texto com [ROOT.Char.GetName] e $variavel$"
+    """
+    if line.lstrip().startswith("#"):
+        return None
+
+    colon = line.find(":")
+    if colon == -1:
+        return None
+
+    first_quote = line.find('"', colon)
+    if first_quote == -1:
+        return None
+
+    i = first_quote + 1
+    while i < len(line):
+        if line[i] == '"':
+            backslashes = 0
+            j = i - 1
+            while j >= 0 and line[j] == "\\":
+                backslashes += 1
+                j -= 1
+
+            if backslashes % 2 == 0:
+                return first_quote, i
+        i += 1
+
+    return None
+
+
+def extract_entries(lines):
+    entries = []
+    for index, line in enumerate(lines):
+        span = find_value_span(line)
+        if span is None:
+            continue
+        start_q, end_q = span
+        text = line[start_q + 1:end_q]
+        if text.strip() == "":
+            continue
+        entries.append({"line_index": index, "text": text})
+    return entries
+
+
+def deduplicate_entries(entries):
+    unique_entries = []
+    text_to_unique_index = {}
+    entry_to_unique_index = []
+
+    for entry in entries:
+        text = entry["text"]
+        unique_index = text_to_unique_index.get(text)
+        if unique_index is None:
+            unique_index = len(unique_entries)
+            text_to_unique_index[text] = unique_index
+            unique_entries.append(entry)
+        entry_to_unique_index.append(unique_index)
+
+    return unique_entries, entry_to_unique_index
+
+
+def read_optional_text_file(path):
+    if not path:
+        return ""
+
+    glossary_path = Path(path).expanduser().resolve()
+    if not glossary_path.exists():
+        raise FileNotFoundError(f"Glossário não encontrado: {glossary_path}")
+
+    text = glossary_path.read_text(encoding="utf-8-sig").strip()
+    if len(text) > 12000:
+        text = text[:12000].rstrip()
+    return text
+
+
+def protect_text(text: str, marker_group: int = 0):
+    """
+    Troca tokens protegidos por marcadores simples antes de enviar ao modelo.
+    Depois da tradução, os marcadores são substituídos de volta pelos tokens originais.
+    """
+    tokens = []
+
+    def repl(match):
+        token = match.group(0)
+        idx = len(tokens)
+        marker = f"\u00a7KEEP{marker_group:04d}{idx:03d}\u00a7"
+        tokens.append((marker, token))
+        return marker
+
+    masked = PROTECTED_TOKEN_RE.sub(repl, text)
+    return masked, tokens
+
+
+def unprotect_text(masked_translation: str, tokens):
+    text = masked_translation
+    missing_markers = []
+
+    for marker, original_token in tokens:
+        if marker not in text:
+            missing_markers.append(marker)
+        text = text.replace(marker, original_token)
+
+    extra_markers = MASK_RE.findall(text)
+
+    if missing_markers:
+        raise ValueError(f"Marcadores protegidos ausentes na resposta: {missing_markers}")
+
+    if extra_markers:
+        raise ValueError(f"Marcadores protegidos extras na resposta: {extra_markers}")
+
+    return text
+
+
+def protected_tokens(text: str):
+    return PROTECTED_TOKEN_RE.findall(text)
+
+
+def protected_token_list(text: str):
+    return [m.group(0) for m in PROTECTED_TOKEN_RE.finditer(text)]
+
+
+def validate_protected_tokens(original_text: str, translated_text: str):
+    original_tokens = protected_token_list(original_text)
+    translated_tokens = protected_token_list(translated_text)
+
+    original_counter = Counter(original_tokens)
+    translated_counter = Counter(translated_tokens)
+
+    if original_counter != translated_counter:
+        missing = original_counter - translated_counter
+        extra = translated_counter - original_counter
+        raise ValueError(
+            "Tokens protegidos alterados. "
+            f"Faltando: {dict(missing)} | Extras: {dict(extra)}"
+        )
+
+
+def make_chunks(entries, max_chars):
+    chunks = []
+    current = []
+    current_chars = 0
+
+    for i, entry in enumerate(entries):
+        masked_text, tokens = protect_text(entry["text"], marker_group=i)
+        item = {
+            "id": str(i),
+            "text": masked_text,
+            "_original_text": entry["text"],
+            "_tokens": tokens,
+        }
+        item_chars = len(masked_text)
+
+        if current and current_chars + item_chars > max_chars:
+            chunks.append(current)
+            current = []
+            current_chars = 0
+
+        current.append(item)
+        current_chars += item_chars
+
+    if current:
+        chunks.append(current)
+
+    return chunks
+
+
+def strip_thinking_and_fences(text: str) -> str:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?", "", text.strip(), flags=re.IGNORECASE).strip()
+        text = re.sub(r"```$", "", text.strip()).strip()
+    return text
+
+
+def save_debug_response(debug_dir: Path, content: str):
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = debug_dir / f"ollama_resposta_invalida_{stamp}.txt"
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def extract_items(content: str):
+    cleaned = strip_thinking_and_fences(content)
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            return parsed["items"]
+        if isinstance(parsed, list):
+            return parsed
+    except Exception:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        parsed = json.loads(cleaned[start:end + 1])
+        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            return parsed["items"]
+
+    start = cleaned.find("[")
+    end = cleaned.rfind("]")
+    if start != -1 and end != -1 and end > start:
+        parsed = json.loads(cleaned[start:end + 1])
+        if isinstance(parsed, list):
+            return parsed
+
+    raise ValueError("A resposta não contém JSON válido com items.")
+
+
+def prepare_batch_for_model(batch):
+    # Remove campos internos antes de enviar ao Ollama.
+    return [{"id": item["id"], "text": item["text"]} for item in batch]
+
+
+def log_message(message, log_callback=None):
+    print(message)
+    if log_callback:
+        log_callback(message)
+
+
+def emit_progress(progress_callback=None, **event):
+    if progress_callback:
+        progress_callback(event)
+
+
+def emit_error(error_callback=None, **event):
+    if error_callback:
+        error_callback(event)
+
+
+def build_retry_feedback(previous_error):
+    reason = str(previous_error).strip()
+    if len(reason) > 1200:
+        reason = reason[:1200].rstrip() + "..."
+
+    return f"""
+CORREÇÃO OBRIGATÓRIA PARA ESTA NOVA TENTATIVA:
+A tentativa anterior foi recusada pelo validador local.
+Motivo da recusa: {reason}
+
+Refaça a tradução do mesmo JSON de entrada corrigindo apenas esse problema.
+Não copie a resposta anterior.
+Não adicione marcadores §KEEP...§ que não existam no item original.
+Não remova marcadores §KEEP...§ existentes no item original.
+Não mova marcadores §KEEP...§ para outro item.
+Mantenha exatamente os mesmos IDs e a mesma quantidade de itens.
+Responda somente com JSON válido.
+""".strip()
+
+
+def call_ollama(
+    model,
+    batch,
+    temperature,
+    num_ctx,
+    retries,
+    debug_dir,
+    strict_placeholders,
+    glossary_text="",
+    log_callback=None,
+    error_callback=None,
+):
+    system_prompt = (
+        "Você é um tradutor profissional de inglês para português do Brasil. "
+        "Você traduz arquivos de localização de jogos e mods. "
+        "Você deve obedecer estritamente ao formato JSON solicitado. "
+        "Marcadores como §KEEP0000000§, §KEEP0001000§ e similares são códigos intocáveis."
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "text": {"type": "string"}
+                    },
+                    "required": ["id", "text"]
+                }
+            }
+        },
+        "required": ["items"]
+    }
+
+    public_batch = prepare_batch_for_model(batch)
+    glossary_block = ""
+    if glossary_text:
+        glossary_block = f"""
+
+GLOSSÁRIO E GUIA DE ESTILO:
+- Siga estes termos e preferências sempre que se aplicarem.
+- Não copie o glossário para a resposta.
+- Se uma regra do glossário conflitar com preservação de marcadores, preserve os marcadores.
+
+{glossary_text}
+""".rstrip()
+
+    user_prompt = f"""
+/no_think
+
+Traduza do inglês para português brasileiro natural os textos no JSON abaixo.
+
+REGRAS OBRIGATÓRIAS:
+- Responda somente com JSON válido.
+- Não explique.
+- Não escreva comentários.
+- Não use markdown.
+- Não adicione texto antes ou depois do JSON.
+- Use exatamente este formato: {{"items":[{{"id":"0","text":"texto traduzido"}}]}}
+- Traduza apenas o valor do campo "text".
+- Mantenha o mesmo "id" de cada item.
+- A saída deve ter exatamente o mesmo número de itens da entrada.
+- Use português brasileiro natural.
+- Se houver tom medieval, fantasia ou jogo, mantenha esse estilo.
+
+REGRAS CRÍTICAS SOBRE MARCADORES:
+- Não traduza, remova, duplique, reorganize internamente ou altere marcadores no formato §KEEP0000000§, §KEEP0001000§, §KEEP0002000§.
+- Copie cada marcador exatamente como aparece.
+- Marcadores representam variáveis, tags, placeholders, ícones, cores ou comandos do jogo.
+- É obrigatório manter todos os marcadores presentes em cada item.
+{glossary_block}
+
+Entrada:
+{json.dumps({"items": public_batch}, ensure_ascii=False, indent=2)}
+""".strip()
+
+    last_error = None
+
+    for attempt in range(1, retries + 1):
+        content = ""
+        try:
+            attempt_user_prompt = user_prompt
+            if last_error is not None:
+                retry_feedback = build_retry_feedback(last_error)
+                attempt_user_prompt = user_prompt.replace(
+                    "\nEntrada:\n",
+                    f"\n{retry_feedback}\n\nEntrada:\n",
+                )
+                log_message(
+                    f"  Retry {attempt - 1}/{retries - 1} com feedback do erro anterior...",
+                    log_callback,
+                )
+
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": attempt_user_prompt}
+                ],
+                "stream": False,
+                "think": False,
+                "format": schema,
+                "options": {
+                    "temperature": temperature,
+                    "num_ctx": num_ctx
+                }
+            }
+            data = json.dumps(payload).encode("utf-8")
+
+            req = urllib.request.Request(
+                OLLAMA_URL,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+
+            with urllib.request.urlopen(req, timeout=900) as response:
+                raw = response.read().decode("utf-8")
+
+            result = json.loads(raw)
+            content = result["message"]["content"]
+            translated = extract_items(content)
+
+            expected_ids = [item["id"] for item in batch]
+            received_ids = [item.get("id") for item in translated]
+
+            if expected_ids != received_ids:
+                raise ValueError(f"IDs diferentes. Esperado {expected_ids}, recebido {received_ids}")
+
+            if len(translated) != len(batch):
+                raise ValueError(f"Quantidade diferente. Esperado {len(batch)}, recebido {len(translated)}")
+
+            final_items = []
+            by_id = {item["id"]: item for item in batch}
+
+            for translated_item in translated:
+                item_id = translated_item["id"]
+                source_item = by_id[item_id]
+                translated_masked_text = translated_item.get("text", "")
+
+                if strict_placeholders:
+                    final_text = unprotect_text(translated_masked_text, source_item["_tokens"])
+                    validate_protected_tokens(source_item["_original_text"], final_text)
+                else:
+                    final_text = translated_masked_text
+                    for marker, original_token in source_item["_tokens"]:
+                        final_text = final_text.replace(marker, original_token)
+
+                final_items.append({"id": item_id, "text": final_text})
+
+            return final_items
+
+        except Exception as e:
+            last_error = e
+            debug_path = None
+            if content:
+                debug_path = save_debug_response(debug_dir, content)
+            if debug_path:
+                message = f"  Tentativa {attempt}/{retries} falhou: {e}. Resposta salva em: {debug_path}"
+            else:
+                message = f"  Tentativa {attempt}/{retries} falhou: {e}"
+            log_message(message, log_callback)
+            emit_error(
+                error_callback,
+                phase="ollama_attempt",
+                attempt=attempt,
+                retries=retries,
+                message=str(e),
+                debug_path=str(debug_path) if debug_path else "",
+            )
+            time.sleep(2)
+
+    raise RuntimeError(f"Falha após {retries} tentativas: {last_error}")
+
+
+def translate_chunk_with_fallback(
+    model,
+    batch,
+    temperature,
+    num_ctx,
+    retries,
+    debug_dir,
+    strict_placeholders,
+    glossary_text="",
+    log_callback=None,
+    error_callback=None,
+    fallback_level=0,
+):
+    try:
+        return call_ollama(
+            model=model,
+            batch=batch,
+            temperature=temperature,
+            num_ctx=num_ctx,
+            retries=retries,
+            debug_dir=debug_dir,
+            strict_placeholders=strict_placeholders,
+            glossary_text=glossary_text,
+            log_callback=log_callback,
+            error_callback=error_callback,
+        )
+    except RuntimeError as e:
+        if len(batch) <= 1:
+            raise
+
+        midpoint = len(batch) // 2
+        left = batch[:midpoint]
+        right = batch[midpoint:]
+        indent = "  " + ("  " * fallback_level)
+        message = (
+            f"{indent}Lote falhou após {retries} tentativas. "
+            f"Dividindo automaticamente em {len(left)} e {len(right)} itens..."
+        )
+        log_message(message, log_callback)
+        emit_error(
+            error_callback,
+            phase="batch_split",
+            message=str(e),
+            items_in_batch=len(batch),
+            left_items=len(left),
+            right_items=len(right),
+        )
+
+        return (
+            translate_chunk_with_fallback(
+                model=model,
+                batch=left,
+                temperature=temperature,
+                num_ctx=num_ctx,
+                retries=retries,
+                debug_dir=debug_dir,
+                strict_placeholders=strict_placeholders,
+                glossary_text=glossary_text,
+                log_callback=log_callback,
+                error_callback=error_callback,
+                fallback_level=fallback_level + 1,
+            )
+            + translate_chunk_with_fallback(
+                model=model,
+                batch=right,
+                temperature=temperature,
+                num_ctx=num_ctx,
+                retries=retries,
+                debug_dir=debug_dir,
+                strict_placeholders=strict_placeholders,
+                glossary_text=glossary_text,
+                log_callback=log_callback,
+                error_callback=error_callback,
+                fallback_level=fallback_level + 1,
+            )
+        )
+
+
+def sanitize_for_yaml_value(text: str) -> str:
+    text = text.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
+    text = text.replace('"', '\\"')
+    return text
+
+
+def replace_entries(lines, entries, translations):
+    new_lines = list(lines)
+    for entry, translated_item in zip(entries, translations):
+        index = entry["line_index"]
+        line = new_lines[index]
+        span = find_value_span(line)
+        if span is None:
+            continue
+        start_q, end_q = span
+        translated_text = sanitize_for_yaml_value(translated_item["text"])
+        new_lines[index] = line[:start_q + 1] + translated_text + line[end_q:]
+    return new_lines
+
+
+def transform_output_path(input_file, input_root, output_root, target_language):
+    relative = input_file.relative_to(input_root)
+    parts = list(relative.parts)
+
+    known_lang_dirs = {
+        "english", "spanish", "french", "german", "russian",
+        "simp_chinese", "korean", "braz_por"
+    }
+    parts = [target_language if p in known_lang_dirs else p for p in parts]
+
+    filename = parts[-1]
+    filename = re.sub(r"_l_[A-Za-z0-9_]+\.yml$", f"_l_{target_language}.yml", filename)
+    parts[-1] = filename
+
+    return output_root.joinpath(*parts)
+
+
+def transform_header(lines, target_language):
+    new_lines = list(lines)
+    for i, line in enumerate(new_lines[:10]):
+        match = HEADER_RE.match(line)
+        if match:
+            indent, trailing = match.groups()
+            new_lines[i] = f"{indent}l_{target_language}:{trailing}"
+            break
+    return new_lines
+
+
+def translate_file(
+    input_file,
+    input_root,
+    output_root,
+    model,
+    target_language,
+    max_chars,
+    temperature,
+    num_ctx,
+    retries,
+    debug_dir,
+    strict_placeholders,
+    glossary_text="",
+    progress_callback=None,
+    log_callback=None,
+    error_callback=None,
+):
+    log_message(f"\nArquivo: {input_file}", log_callback)
+    emit_progress(progress_callback, phase="file_started", input_file=str(input_file))
+    text, bom = read_text_preserve_bom(input_file)
+    lines = text.splitlines(True)
+    entries = extract_entries(lines)
+    unique_entries, entry_to_unique_index = deduplicate_entries(entries)
+
+    log_message(f"  Entradas traduzíveis encontradas: {len(entries)}", log_callback)
+    if len(unique_entries) != len(entries):
+        repeated = len(entries) - len(unique_entries)
+        log_message(
+            f"  Textos únicos para traduzir: {len(unique_entries)} ({repeated} repetidos reaproveitados)",
+            log_callback,
+        )
+
+    output_file = transform_output_path(input_file, input_root, output_root, target_language)
+    emit_progress(
+        progress_callback,
+        phase="file_analyzed",
+        input_file=str(input_file),
+        output_file=str(output_file),
+        entries_total=len(entries),
+        unique_entries_total=len(unique_entries),
+    )
+
+    if not entries:
+        new_lines = transform_header(lines, target_language)
+        write_text_preserve_bom(output_file, "".join(new_lines), bom)
+        log_message(f"  Sem entradas. Arquivo copiado para: {output_file}", log_callback)
+        emit_progress(
+            progress_callback,
+            phase="file_saved",
+            input_file=str(input_file),
+            output_file=str(output_file),
+            entries_total=0,
+            chunks_total=0,
+        )
+        return output_file
+
+    chunks = make_chunks(unique_entries, max_chars=max_chars)
+    log_message(f"  Lotes: {len(chunks)}", log_callback)
+    emit_progress(
+        progress_callback,
+        phase="chunks_created",
+        input_file=str(input_file),
+        output_file=str(output_file),
+        entries_total=len(entries),
+        unique_entries_total=len(unique_entries),
+        chunks_total=len(chunks),
+    )
+
+    translations_by_index = {}
+
+    for chunk_number, chunk in enumerate(chunks, start=1):
+        log_message(f"  Traduzindo lote {chunk_number}/{len(chunks)} com {len(chunk)} itens...", log_callback)
+        emit_progress(
+            progress_callback,
+            phase="chunk_started",
+            input_file=str(input_file),
+            output_file=str(output_file),
+            chunk_number=chunk_number,
+            chunks_total=len(chunks),
+            items_in_chunk=len(chunk),
+            entries_total=len(entries),
+            unique_entries_total=len(unique_entries),
+        )
+        translated_chunk = translate_chunk_with_fallback(
+            model=model,
+            batch=chunk,
+            temperature=temperature,
+            num_ctx=num_ctx,
+            retries=retries,
+            debug_dir=debug_dir,
+            strict_placeholders=strict_placeholders,
+            glossary_text=glossary_text,
+            log_callback=log_callback,
+            error_callback=error_callback,
+        )
+        for item in translated_chunk:
+            translations_by_index[int(item["id"])] = item
+        emit_progress(
+            progress_callback,
+            phase="chunk_completed",
+            input_file=str(input_file),
+            output_file=str(output_file),
+            chunk_number=chunk_number,
+            chunks_total=len(chunks),
+            items_in_chunk=len(chunk),
+            entries_total=len(entries),
+            unique_entries_total=len(unique_entries),
+        )
+
+    translations = [
+        translations_by_index[entry_to_unique_index[i]]
+        for i in range(len(entries))
+    ]
+    new_lines = replace_entries(lines, entries, translations)
+    new_lines = transform_header(new_lines, target_language)
+    write_text_preserve_bom(output_file, "".join(new_lines), bom)
+
+    log_message(f"  Salvo em: {output_file}", log_callback)
+    emit_progress(
+        progress_callback,
+        phase="file_saved",
+        input_file=str(input_file),
+        output_file=str(output_file),
+        entries_total=len(entries),
+        unique_entries_total=len(unique_entries),
+        chunks_total=len(chunks),
+    )
+    return output_file
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Traduz arquivos .yml de localização usando Ollama local.")
+    parser.add_argument("--input", required=True, help="Pasta ou arquivo .yml de entrada.")
+    parser.add_argument("--output", required=True, help="Pasta de saída.")
+    parser.add_argument("--model", default="qwen3:8b", help="Modelo do Ollama.")
+    parser.add_argument("--target-language", default="braz_por", help="Idioma de saída. Padrão: braz_por")
+    parser.add_argument("--max-chars", type=int, default=4000, help="Tamanho aproximado de cada lote em caracteres.")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Temperatura do modelo.")
+    parser.add_argument("--num-ctx", type=int, default=32768, help="Janela de contexto enviada ao Ollama.")
+    parser.add_argument("--retries", type=int, default=5, help="Tentativas por lote em caso de erro.")
+    parser.add_argument("--debug-dir", default=".ollama_debug", help="Pasta onde salvar respostas inválidas do modelo.")
+    parser.add_argument("--glossary", default="", help="Arquivo .txt opcional com glossário e guia de estilo.")
+    parser.add_argument(
+        "--no-strict-placeholders",
+        action="store_true",
+        help="Desativa validação rígida de placeholders. Não recomendado."
+    )
+
+    args = parser.parse_args()
+
+    input_path = Path(args.input).resolve()
+    output_root = Path(args.output).resolve()
+    debug_dir = Path(args.debug_dir).resolve()
+    strict_placeholders = not args.no_strict_placeholders
+    try:
+        glossary_text = read_optional_text_file(args.glossary)
+    except OSError as e:
+        print(e)
+        sys.exit(1)
+
+    if not input_path.exists():
+        print(f"Entrada não encontrada: {input_path}")
+        sys.exit(1)
+
+    if input_path.is_file():
+        files = [input_path]
+        input_root = input_path.parent
+    else:
+        files = sorted(input_path.rglob("*.yml"))
+        input_root = input_path
+
+    if not files:
+        print("Nenhum arquivo .yml encontrado.")
+        sys.exit(1)
+
+    print(f"Modelo: {args.model}")
+    print(f"Entrada: {input_path}")
+    print(f"Saída: {output_root}")
+    print(f"Arquivos encontrados: {len(files)}")
+    print(f"Validação rígida de placeholders: {'ativada' if strict_placeholders else 'desativada'}")
+    if glossary_text:
+        print(f"Glossário: {Path(args.glossary).resolve()}")
+
+    for file in files:
+        try:
+            translate_file(
+                input_file=file,
+                input_root=input_root,
+                output_root=output_root,
+                model=args.model,
+                target_language=args.target_language,
+                max_chars=args.max_chars,
+                temperature=args.temperature,
+                num_ctx=args.num_ctx,
+                retries=args.retries,
+                debug_dir=debug_dir,
+                strict_placeholders=strict_placeholders,
+                glossary_text=glossary_text,
+            )
+        except Exception as e:
+            print(f"\nERRO ao traduzir {file}: {e}")
+            print("O processo foi interrompido para evitar arquivo incompleto ou com placeholders quebrados.")
+            print("Dica: tente reduzir --max-chars para 1500 ou 1000 e rode novamente.")
+            sys.exit(1)
+
+    print("\nConcluído.")
+
+
+if __name__ == "__main__":
+    main()

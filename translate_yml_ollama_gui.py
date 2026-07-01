@@ -1,0 +1,603 @@
+import os
+import queue
+import threading
+import traceback
+from datetime import datetime
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from translate_yml_ollama_v3 import read_optional_text_file, translate_file
+
+
+APP_TITLE = "Tradutor YML Ollama"
+
+
+class TranslatorApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("1040x760")
+        self.root.minsize(860, 620)
+
+        self.base_dir = Path.cwd()
+        self.event_queue = queue.Queue()
+        self.worker = None
+        self.running = False
+        self.total_files = 0
+        self.completed_files = 0
+        self.current_debug_dir = self.base_dir / ".ollama_debug"
+        self.error_log_path = self.current_debug_dir / "erros_gui.log"
+
+        self.input_var = tk.StringVar(value=str(self.base_dir / "entrada"))
+        self.output_var = tk.StringVar(value=str(self.base_dir / "saida"))
+        self.debug_var = tk.StringVar(value=str(self.current_debug_dir))
+        self.glossary_var = tk.StringVar(value="")
+        self.model_var = tk.StringVar(value="qwen3:8b")
+        self.target_var = tk.StringVar(value="braz_por")
+        self.max_chars_var = tk.StringVar(value="3000")
+        self.temperature_var = tk.StringVar(value="0")
+        self.num_ctx_var = tk.StringVar(value="32768")
+        self.retries_var = tk.StringVar(value="5")
+        self.strict_var = tk.BooleanVar(value=True)
+
+        self.status_var = tk.StringVar(value="Pronto")
+        self.file_status_var = tk.StringVar(value="Nenhum arquivo em andamento")
+        self.count_status_var = tk.StringVar(value="0 de 0 arquivos")
+        self.chunk_status_var = tk.StringVar(value="0 de 0 lotes")
+
+        self.configure_style()
+        self.build_ui()
+        self.root.after(100, self.drain_events)
+
+    def configure_style(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+
+        self.colors = {
+            "bg": "#F7FAF9",
+            "surface": "#FFFFFF",
+            "surface_alt": "#E8F1F4",
+            "text": "#134E4A",
+            "muted": "#4B6B68",
+            "primary": "#0D9488",
+            "primary_dark": "#0F766E",
+            "danger": "#DC2626",
+            "border": "#A7DCD7",
+        }
+
+        self.root.configure(bg=self.colors["bg"])
+        style.configure(".", font=("Segoe UI", 10), background=self.colors["bg"], foreground=self.colors["text"])
+        style.configure("TFrame", background=self.colors["bg"])
+        style.configure("Surface.TFrame", background=self.colors["surface"], relief="solid", borderwidth=1)
+        style.configure("TLabel", background=self.colors["bg"], foreground=self.colors["text"])
+        style.configure("Muted.TLabel", background=self.colors["bg"], foreground=self.colors["muted"])
+        style.configure("Surface.TLabel", background=self.colors["surface"], foreground=self.colors["text"])
+        style.configure("Title.TLabel", font=("Segoe UI", 16, "bold"), background=self.colors["bg"], foreground=self.colors["text"])
+        style.configure("Section.TLabel", font=("Segoe UI", 10, "bold"), background=self.colors["surface"], foreground=self.colors["text"])
+        style.configure("TButton", padding=(12, 7), background=self.colors["surface_alt"], foreground=self.colors["text"])
+        style.map("TButton", background=[("active", "#D5ECE9"), ("disabled", "#EEF2F2")])
+        style.configure("Primary.TButton", background=self.colors["primary"], foreground="#FFFFFF")
+        style.map("Primary.TButton", background=[("active", self.colors["primary_dark"]), ("disabled", "#9CCFCC")])
+        style.configure("Danger.TLabel", background=self.colors["surface"], foreground=self.colors["danger"])
+        style.configure("Horizontal.TProgressbar", troughcolor="#D7EAE8", background=self.colors["primary"], bordercolor="#D7EAE8")
+        style.configure("TNotebook", background=self.colors["bg"], borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(14, 8))
+        style.configure("Treeview", rowheight=26, fieldbackground=self.colors["surface"], background=self.colors["surface"])
+
+    def build_ui(self):
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(3, weight=1)
+
+        header = ttk.Frame(self.root, padding=(18, 14, 18, 8))
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text=APP_TITLE, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            header,
+            text="Tradução local de arquivos .yml com progresso em tempo real e registro de erros.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(3, 0))
+
+        self.build_config_panel()
+        self.build_progress_panel()
+        self.build_tabs()
+
+    def build_config_panel(self):
+        panel = ttk.Frame(self.root, padding=14, style="Surface.TFrame")
+        panel.grid(row=1, column=0, sticky="ew", padx=18, pady=(8, 10))
+        for col in range(6):
+            panel.columnconfigure(col, weight=1)
+
+        ttk.Label(panel, text="Entrada", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.add_input_row(panel, 1)
+
+        ttk.Label(panel, text="Saída", style="Section.TLabel").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.add_path_row(panel, 3, self.output_var, self.choose_output, "Pasta de saída")
+
+        ttk.Label(panel, text="Debug", style="Section.TLabel").grid(row=4, column=0, sticky="w", pady=(10, 0))
+        self.add_path_row(panel, 5, self.debug_var, self.choose_debug, "Pasta para respostas inválidas e erros")
+
+        ttk.Label(panel, text="Glossário / guia de estilo", style="Section.TLabel").grid(row=6, column=0, sticky="w", pady=(10, 0))
+        self.add_path_row(panel, 7, self.glossary_var, self.choose_glossary, "Arquivo .txt opcional com termos e regras de tradução")
+
+        fields = ttk.Frame(panel, style="Surface.TFrame")
+        fields.grid(row=8, column=0, columnspan=6, sticky="ew", pady=(12, 0))
+        for col in range(12):
+            fields.columnconfigure(col, weight=1)
+
+        self.add_labeled_entry(fields, 0, 0, "Modelo", self.model_var)
+        self.add_labeled_entry(fields, 0, 2, "Idioma alvo", self.target_var)
+        self.add_labeled_entry(fields, 0, 4, "Max chars", self.max_chars_var, width=9)
+        self.add_labeled_entry(fields, 0, 6, "Temperatura", self.temperature_var, width=9)
+        self.add_labeled_entry(fields, 0, 8, "Num ctx", self.num_ctx_var, width=9)
+        self.add_labeled_entry(fields, 0, 10, "Tentativas", self.retries_var, width=9)
+
+        actions = ttk.Frame(panel, style="Surface.TFrame")
+        actions.grid(row=9, column=0, columnspan=6, sticky="ew", pady=(12, 0))
+        actions.columnconfigure(0, weight=1)
+        self.strict_check = ttk.Checkbutton(
+            actions,
+            text="Validação rígida de placeholders",
+            variable=self.strict_var,
+        )
+        self.strict_check.grid(row=0, column=0, sticky="w")
+        self.start_button = ttk.Button(actions, text="Iniciar tradução", style="Primary.TButton", command=self.start_translation)
+        self.start_button.grid(row=0, column=1, sticky="e")
+        ttk.Button(actions, text="Abrir saída", command=self.open_output).grid(row=0, column=2, sticky="e", padx=(8, 0))
+        ttk.Button(actions, text="Abrir debug", command=self.open_debug).grid(row=0, column=3, sticky="e", padx=(8, 0))
+
+    def add_path_row(self, parent, row, variable, command, label):
+        entry = ttk.Entry(parent, textvariable=variable)
+        entry.grid(row=row, column=0, columnspan=5, sticky="ew", pady=(4, 0))
+        button = ttk.Button(parent, text="Selecionar", command=command)
+        button.grid(row=row, column=5, sticky="e", padx=(8, 0), pady=(4, 0))
+        entry.configure(width=80)
+        entry.bind("<FocusIn>", lambda _event: self.status_var.set(label))
+
+    def add_input_row(self, parent, row):
+        entry = ttk.Entry(parent, textvariable=self.input_var)
+        entry.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        entry.configure(width=80)
+        entry.bind("<FocusIn>", lambda _event: self.status_var.set("Arquivo ou pasta .yml"))
+        ttk.Button(parent, text="Pasta", command=self.choose_input_folder).grid(
+            row=row,
+            column=4,
+            sticky="e",
+            padx=(8, 0),
+            pady=(4, 0),
+        )
+        ttk.Button(parent, text="Arquivo", command=self.choose_input_file).grid(
+            row=row,
+            column=5,
+            sticky="e",
+            padx=(8, 0),
+            pady=(4, 0),
+        )
+
+    def add_labeled_entry(self, parent, row, col, label, variable, width=18):
+        ttk.Label(parent, text=label, style="Surface.TLabel").grid(row=row, column=col, sticky="w", padx=(0, 4))
+        ttk.Entry(parent, textvariable=variable, width=width).grid(row=row, column=col + 1, sticky="ew", padx=(0, 10))
+
+    def build_progress_panel(self):
+        panel = ttk.Frame(self.root, padding=14, style="Surface.TFrame")
+        panel.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 10))
+        panel.columnconfigure(0, weight=1)
+
+        ttk.Label(panel, textvariable=self.status_var, style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(panel, textvariable=self.count_status_var, style="Surface.TLabel").grid(row=0, column=1, sticky="e")
+        self.overall_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
+        self.overall_progress.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 12))
+
+        ttk.Label(panel, textvariable=self.file_status_var, style="Surface.TLabel").grid(row=2, column=0, sticky="w")
+        ttk.Label(panel, textvariable=self.chunk_status_var, style="Surface.TLabel").grid(row=2, column=1, sticky="e")
+        self.file_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
+        self.file_progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(7, 0))
+
+    def build_tabs(self):
+        notebook = ttk.Notebook(self.root)
+        notebook.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 18))
+
+        log_frame = ttk.Frame(notebook, padding=10)
+        log_frame.rowconfigure(0, weight=1)
+        log_frame.columnconfigure(0, weight=1)
+        self.log_text = tk.Text(log_frame, wrap="word", height=14, borderwidth=0, padx=10, pady=10)
+        self.log_text.configure(bg=self.colors["surface"], fg=self.colors["text"], insertbackground=self.colors["text"])
+        log_scroll = ttk.Scrollbar(log_frame, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        log_scroll.grid(row=0, column=1, sticky="ns")
+        notebook.add(log_frame, text="Log")
+
+        error_frame = ttk.Frame(notebook, padding=10)
+        error_frame.rowconfigure(1, weight=1)
+        error_frame.columnconfigure(0, weight=1)
+        ttk.Label(
+            error_frame,
+            text="Erros também são gravados em .ollama_debug\\erros_gui.log. Respostas inválidas do modelo ficam na mesma pasta.",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        columns = ("time", "phase", "message", "debug")
+        self.error_tree = ttk.Treeview(error_frame, columns=columns, show="headings", selectmode="browse")
+        self.error_tree.heading("time", text="Hora")
+        self.error_tree.heading("phase", text="Fase")
+        self.error_tree.heading("message", text="Erro")
+        self.error_tree.heading("debug", text="Arquivo debug")
+        self.error_tree.column("time", width=145, stretch=False)
+        self.error_tree.column("phase", width=120, stretch=False)
+        self.error_tree.column("message", width=460, stretch=True)
+        self.error_tree.column("debug", width=240, stretch=True)
+        self.error_tree.grid(row=1, column=0, sticky="nsew")
+        self.error_tree.bind("<<TreeviewSelect>>", self.show_selected_error)
+
+        error_scroll = ttk.Scrollbar(error_frame, command=self.error_tree.yview)
+        self.error_tree.configure(yscrollcommand=error_scroll.set)
+        error_scroll.grid(row=1, column=1, sticky="ns")
+
+        self.error_detail = tk.Text(error_frame, wrap="word", height=7, borderwidth=0, padx=10, pady=10)
+        self.error_detail.configure(bg=self.colors["surface"], fg=self.colors["text"], insertbackground=self.colors["text"])
+        self.error_detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.error_detail.insert("end", "Nenhum erro registrado nesta sessão.")
+        self.error_detail.configure(state="disabled")
+        notebook.add(error_frame, text="Erros")
+
+    def choose_input_folder(self):
+        path = filedialog.askdirectory(title="Selecionar pasta de entrada")
+        if path:
+            self.input_var.set(path)
+
+    def choose_input_file(self):
+        path = filedialog.askopenfilename(title="Selecionar arquivo .yml", filetypes=[("YML", "*.yml"), ("Todos", "*.*")])
+        if path:
+            self.input_var.set(path)
+
+    def choose_output(self):
+        path = filedialog.askdirectory(title="Selecionar pasta de saída")
+        if path:
+            self.output_var.set(path)
+
+    def choose_debug(self):
+        path = filedialog.askdirectory(title="Selecionar pasta de debug")
+        if path:
+            self.debug_var.set(path)
+
+    def choose_glossary(self):
+        path = filedialog.askopenfilename(
+            title="Selecionar glossário",
+            filetypes=[("Texto", "*.txt"), ("Markdown", "*.md"), ("Todos", "*.*")],
+        )
+        if path:
+            self.glossary_var.set(path)
+
+    def open_output(self):
+        self.open_folder(self.output_var.get())
+
+    def open_debug(self):
+        self.open_folder(self.debug_var.get())
+
+    def open_folder(self, path):
+        target = Path(path).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(target))
+
+    def start_translation(self):
+        if self.running:
+            return
+
+        try:
+            config = self.read_config()
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+            return
+
+        self.clear_session()
+        self.running = True
+        self.set_controls_enabled(False)
+        self.status_var.set("Preparando tradução")
+        self.worker = threading.Thread(target=self.translation_worker, args=(config,), daemon=True)
+        self.worker.start()
+
+    def read_config(self):
+        input_path = Path(self.input_var.get()).expanduser().resolve()
+        output_root = Path(self.output_var.get()).expanduser().resolve()
+        debug_dir = Path(self.debug_var.get()).expanduser().resolve()
+
+        if not input_path.exists():
+            raise ValueError(f"Entrada não encontrada:\n{input_path}")
+
+        try:
+            max_chars = int(self.max_chars_var.get())
+            num_ctx = int(self.num_ctx_var.get())
+            retries = int(self.retries_var.get())
+            temperature = float(self.temperature_var.get().replace(",", "."))
+        except ValueError as exc:
+            raise ValueError("Max chars, temperatura, num ctx e tentativas precisam ser números válidos.") from exc
+
+        if max_chars <= 0 or num_ctx <= 0 or retries <= 0:
+            raise ValueError("Max chars, num ctx e tentativas precisam ser maiores que zero.")
+
+        model = self.model_var.get().strip()
+        target_language = self.target_var.get().strip()
+        if not model:
+            raise ValueError("Informe o modelo do Ollama.")
+        if not target_language:
+            raise ValueError("Informe o idioma alvo.")
+
+        try:
+            glossary_text = read_optional_text_file(self.glossary_var.get().strip())
+        except OSError as exc:
+            raise ValueError(str(exc)) from exc
+
+        return {
+            "input_path": input_path,
+            "output_root": output_root,
+            "debug_dir": debug_dir,
+            "glossary_path": self.glossary_var.get().strip(),
+            "glossary_text": glossary_text,
+            "model": model,
+            "target_language": target_language,
+            "max_chars": max_chars,
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "retries": retries,
+            "strict_placeholders": self.strict_var.get(),
+        }
+
+    def clear_session(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        for item in self.error_tree.get_children():
+            self.error_tree.delete(item)
+        self.error_detail.configure(state="normal")
+        self.error_detail.delete("1.0", "end")
+        self.error_detail.insert("end", "Nenhum erro registrado nesta sessão.")
+        self.error_detail.configure(state="disabled")
+        self.overall_progress["value"] = 0
+        self.file_progress["value"] = 0
+        self.completed_files = 0
+        self.total_files = 0
+        self.count_status_var.set("0 de 0 arquivos")
+        self.chunk_status_var.set("0 de 0 lotes")
+        self.file_status_var.set("Nenhum arquivo em andamento")
+
+    def set_controls_enabled(self, enabled):
+        state = "normal" if enabled else "disabled"
+        self.start_button.configure(state=state)
+
+    def translation_worker(self, config):
+        try:
+            self.current_debug_dir = config["debug_dir"]
+            self.error_log_path = self.current_debug_dir / "erros_gui.log"
+            self.current_debug_dir.mkdir(parents=True, exist_ok=True)
+            self.append_error_log("=== Sessão iniciada em " + self.timestamp() + " ===")
+
+            input_path = config["input_path"]
+            if input_path.is_file():
+                files = [input_path]
+                input_root = input_path.parent
+            else:
+                files = sorted(input_path.rglob("*.yml"))
+                input_root = input_path
+
+            if not files:
+                raise RuntimeError("Nenhum arquivo .yml encontrado.")
+
+            self.event_queue.put(("init", {"total_files": len(files), "input_path": str(input_path)}))
+            self.queue_log(f"Modelo: {config['model']}")
+            self.queue_log(f"Entrada: {input_path}")
+            self.queue_log(f"Saída: {config['output_root']}")
+            self.queue_log(f"Arquivos encontrados: {len(files)}")
+            if config["glossary_text"]:
+                self.queue_log(f"Glossário: {config['glossary_path']}")
+            self.queue_log(
+                "Validação rígida de placeholders: "
+                + ("ativada" if config["strict_placeholders"] else "desativada")
+            )
+
+            for index, file in enumerate(files, start=1):
+                self.event_queue.put(("file_index", {"index": index, "total_files": len(files), "file": str(file)}))
+
+                def progress_callback(event, file_index=index):
+                    event["file_index"] = file_index
+                    event["total_files"] = len(files)
+                    self.event_queue.put(("progress", event))
+
+                def log_callback(message):
+                    self.queue_log(message)
+
+                def error_callback(event, file_path=file):
+                    event["input_file"] = str(file_path)
+                    self.queue_error(event)
+
+                translate_file(
+                    input_file=file,
+                    input_root=input_root,
+                    output_root=config["output_root"],
+                    model=config["model"],
+                    target_language=config["target_language"],
+                    max_chars=config["max_chars"],
+                    temperature=config["temperature"],
+                    num_ctx=config["num_ctx"],
+                    retries=config["retries"],
+                    debug_dir=config["debug_dir"],
+                    strict_placeholders=config["strict_placeholders"],
+                    glossary_text=config["glossary_text"],
+                    progress_callback=progress_callback,
+                    log_callback=log_callback,
+                    error_callback=error_callback,
+                )
+                self.event_queue.put(("file_done", {"index": index, "total_files": len(files), "file": str(file)}))
+
+            self.event_queue.put(("done", {"ok": True}))
+        except Exception as exc:
+            detail = traceback.format_exc()
+            self.queue_error({"phase": "processo", "message": str(exc), "traceback": detail, "debug_path": ""})
+            self.event_queue.put(("done", {"ok": False, "message": str(exc)}))
+
+    def queue_log(self, message):
+        self.event_queue.put(("log", {"message": message}))
+
+    def queue_error(self, event):
+        event = dict(event)
+        event.setdefault("time", self.timestamp())
+        event.setdefault("phase", "")
+        event.setdefault("message", "")
+        event.setdefault("debug_path", "")
+        self.append_error_log(self.format_error_for_file(event))
+        self.event_queue.put(("error", event))
+
+    def append_error_log(self, text):
+        try:
+            self.error_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.error_log_path.open("a", encoding="utf-8") as f:
+                f.write(text.rstrip() + "\n")
+        except OSError:
+            pass
+
+    def drain_events(self):
+        while True:
+            try:
+                kind, payload = self.event_queue.get_nowait()
+            except queue.Empty:
+                break
+            self.handle_event(kind, payload)
+        self.root.after(100, self.drain_events)
+
+    def handle_event(self, kind, payload):
+        if kind == "init":
+            self.total_files = payload["total_files"]
+            self.completed_files = 0
+            self.count_status_var.set(f"0 de {self.total_files} arquivos")
+            self.status_var.set("Tradução em andamento")
+        elif kind == "file_index":
+            file_name = Path(payload["file"]).name
+            self.file_status_var.set(file_name)
+            self.file_progress["value"] = 0
+            self.chunk_status_var.set("0 de 0 lotes")
+        elif kind == "progress":
+            self.apply_progress(payload)
+        elif kind == "file_done":
+            self.completed_files = payload["index"]
+            self.update_overall_progress()
+        elif kind == "log":
+            self.append_log(payload["message"])
+        elif kind == "error":
+            self.add_error(payload)
+        elif kind == "done":
+            self.running = False
+            self.set_controls_enabled(True)
+            if payload.get("ok"):
+                self.status_var.set("Concluído")
+                self.overall_progress["value"] = 100
+                self.file_progress["value"] = 100
+                self.append_log("\nConcluído.")
+            else:
+                self.status_var.set("Interrompido por erro")
+                self.append_log("\nERRO: " + payload.get("message", "Falha desconhecida"))
+
+    def apply_progress(self, event):
+        phase = event.get("phase")
+        input_file = event.get("input_file", "")
+        if input_file:
+            self.file_status_var.set(Path(input_file).name)
+
+        chunks_total = int(event.get("chunks_total") or 0)
+        chunk_number = int(event.get("chunk_number") or 0)
+
+        if phase == "chunks_created":
+            self.chunk_status_var.set(f"0 de {chunks_total} lotes")
+            self.file_progress["value"] = 0
+        elif phase == "chunk_started":
+            self.chunk_status_var.set(f"{max(chunk_number - 1, 0)} de {chunks_total} lotes")
+            if chunks_total:
+                self.file_progress["value"] = max(((chunk_number - 1) / chunks_total) * 100, 0)
+        elif phase == "chunk_completed":
+            self.chunk_status_var.set(f"{chunk_number} de {chunks_total} lotes")
+            if chunks_total:
+                self.file_progress["value"] = (chunk_number / chunks_total) * 100
+        elif phase == "file_saved":
+            self.file_progress["value"] = 100
+
+        self.update_overall_progress(current_file_index=int(event.get("file_index") or 0))
+
+    def update_overall_progress(self, current_file_index=None):
+        if not self.total_files:
+            self.overall_progress["value"] = 0
+            return
+        done = self.completed_files
+        if current_file_index:
+            done = max(done, current_file_index - 1)
+        self.overall_progress["value"] = (done / self.total_files) * 100
+        self.count_status_var.set(f"{self.completed_files} de {self.total_files} arquivos")
+
+    def append_log(self, message):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", message.rstrip() + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def add_error(self, event):
+        if len(self.error_tree.get_children()) == 0:
+            self.error_detail.configure(state="normal")
+            self.error_detail.delete("1.0", "end")
+            self.error_detail.configure(state="disabled")
+
+        values = (
+            event.get("time", self.timestamp()),
+            event.get("phase", ""),
+            event.get("message", ""),
+            event.get("debug_path", ""),
+        )
+        item_id = self.error_tree.insert("", "end", values=values)
+        self.error_tree.selection_set(item_id)
+        self.error_tree.focus(item_id)
+        self.show_error_detail(event)
+
+    def show_selected_error(self, _event):
+        selected = self.error_tree.selection()
+        if not selected:
+            return
+        values = self.error_tree.item(selected[0], "values")
+        detail = {
+            "time": values[0],
+            "phase": values[1],
+            "message": values[2],
+            "debug_path": values[3],
+        }
+        self.show_error_detail(detail)
+
+    def show_error_detail(self, event):
+        self.error_detail.configure(state="normal")
+        self.error_detail.delete("1.0", "end")
+        self.error_detail.insert("end", self.format_error_for_file(event))
+        self.error_detail.configure(state="disabled")
+
+    def format_error_for_file(self, event):
+        lines = [
+            f"[{event.get('time', self.timestamp())}] {event.get('phase', '')}",
+            f"Mensagem: {event.get('message', '')}",
+        ]
+        if event.get("input_file"):
+            lines.append(f"Arquivo: {event.get('input_file')}")
+        if event.get("debug_path"):
+            lines.append(f"Debug: {event.get('debug_path')}")
+        if event.get("attempt"):
+            lines.append(f"Tentativa: {event.get('attempt')}/{event.get('retries')}")
+        if event.get("traceback"):
+            lines.append("")
+            lines.append(event.get("traceback"))
+        return "\n".join(lines)
+
+    def timestamp(self):
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def main():
+    root = tk.Tk()
+    app = TranslatorApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
