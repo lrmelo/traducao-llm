@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
+DEFAULT_TARGET_LANGUAGE = "spanish"
 HEADER_RE = re.compile(r'^(\s*)l_[A-Za-z0-9_]+:(\s*)$')
 
 # Tokens que NUNCA devem ser traduzidos/removidos.
@@ -924,7 +925,11 @@ def main():
     parser.add_argument("--input", required=True, help="Pasta ou arquivo .yml de entrada.")
     parser.add_argument("--output", required=True, help="Pasta de saída.")
     parser.add_argument("--model", default="qwen3:8b", help="Modelo do Ollama.")
-    parser.add_argument("--target-language", default="braz_por", help="Idioma de saída. Padrão: braz_por")
+    parser.add_argument(
+        "--target-language",
+        default=DEFAULT_TARGET_LANGUAGE,
+        help=f"Idioma de saída. Padrão: {DEFAULT_TARGET_LANGUAGE}"
+    )
     parser.add_argument("--max-chars", type=int, default=4000, help="Tamanho aproximado de cada lote em caracteres.")
     parser.add_argument("--temperature", type=float, default=0.0, help="Temperatura do modelo.")
     parser.add_argument("--num-ctx", type=int, default=32768, help="Janela de contexto enviada ao Ollama.")

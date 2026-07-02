@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from sync_yml_translation import sync_translation_tree
-from translate_yml_ollama_v3 import read_optional_text_file, translate_file
+from translate_yml_ollama_v3 import DEFAULT_TARGET_LANGUAGE, read_optional_text_file, translate_file
 
 
 APP_TITLE = "Tradutor YML Ollama"
@@ -38,7 +38,7 @@ class TranslatorApp:
         self.sync_translated_var = tk.StringVar(value=str(self.base_dir / "saida"))
         self.sync_output_var = tk.StringVar(value=str(self.base_dir / "saida_sincronizada"))
         self.model_var = tk.StringVar(value="qwen3:8b")
-        self.target_var = tk.StringVar(value="braz_por")
+        self.target_var = tk.StringVar(value=DEFAULT_TARGET_LANGUAGE)
         self.max_chars_var = tk.StringVar(value="3000")
         self.temperature_var = tk.StringVar(value="0")
         self.num_ctx_var = tk.StringVar(value="32768")

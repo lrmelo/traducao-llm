@@ -43,13 +43,14 @@ Na interface você pode configurar:
 - `Saída`: pasta onde os arquivos traduzidos serão criados.
 - `Debug`: pasta onde logs e respostas inválidas serão salvos.
 - `Modelo`: modelo do Ollama que será usado.
+- `Idioma alvo`: por padrão `spanish`, para usar o slot espanhol do CK3/AGOT com textos em português.
 - `Glossário / guia de estilo`: arquivo `.txt` opcional com regras de tradução.
 
 ## Traduzir pelo terminal
 
 ```powershell
 cd C:\traducao-llm
-py .\translate_yml_ollama_v3.py --input .\entrada --output .\saida --model qwen3:8b --temperature 0 --max-chars 3000 --retries 5
+py .\translate_yml_ollama_v3.py --input .\entrada --output .\saida --target-language spanish --model qwen3:8b --temperature 0 --max-chars 3000 --retries 5
 ```
 
 ## Trocar o modelo
@@ -69,6 +70,7 @@ py .\translate_yml_ollama_v3.py --input .\entrada --output .\saida --model outro
 ## Parâmetros principais
 
 - `model`: modelo do Ollama.
+- `target-language`: idioma usado no nome da pasta, nome dos arquivos e cabeçalho dos `.yml`. O padrão é `spanish`.
 - `temperature`: criatividade do modelo. Para tradução técnica, use `0`.
 - `max-chars`: tamanho aproximado de cada lote enviado ao modelo. Se houver muitos erros, reduza.
 - `retries`: quantas vezes tentar novamente quando um lote falhar.
@@ -107,5 +109,6 @@ Por padrão, os arquivos ficam em `.ollama_debug`:
 ## Observações
 
 - A tradução automática ainda precisa de revisão humana.
+- Por padrão, o projeto gera arquivos `l_spanish` com textos em português para funcionar junto de traduções PT-BR que usam o slot espanhol do CK3.
 - A validação rígida de placeholders deve ficar ativada na maioria dos casos.
 - As pastas `entrada`, `saida` e `.ollama_debug` são ignoradas pelo Git.
