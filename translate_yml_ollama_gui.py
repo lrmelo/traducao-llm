@@ -7,6 +7,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from sync_yml_translation import sync_translation_tree
 from translate_yml_ollama_v3 import read_optional_text_file, translate_file
 
 
@@ -33,6 +34,9 @@ class TranslatorApp:
         self.output_var = tk.StringVar(value=str(self.base_dir / "saida"))
         self.debug_var = tk.StringVar(value=str(self.current_debug_dir))
         self.glossary_var = tk.StringVar(value="")
+        self.sync_original_var = tk.StringVar(value=str(self.base_dir / "entrada"))
+        self.sync_translated_var = tk.StringVar(value=str(self.base_dir / "saida"))
+        self.sync_output_var = tk.StringVar(value=str(self.base_dir / "saida_sincronizada"))
         self.model_var = tk.StringVar(value="qwen3:8b")
         self.target_var = tk.StringVar(value="braz_por")
         self.max_chars_var = tk.StringVar(value="3000")
@@ -89,7 +93,7 @@ class TranslatorApp:
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(3, weight=1)
 
-        header = ttk.Frame(self.root, padding=(18, 14, 18, 8))
+        header = ttk.Frame(self.root, padding=(18, 12, 18, 6))
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text=APP_TITLE, style="Title.TLabel").grid(row=0, column=0, sticky="w")
@@ -99,105 +103,169 @@ class TranslatorApp:
             style="Muted.TLabel",
         ).grid(row=1, column=0, sticky="w", pady=(3, 0))
 
-        self.build_config_panel()
+        self.build_model_panel()
         self.build_progress_panel()
         self.build_tabs()
 
-    def build_config_panel(self):
-        panel = ttk.Frame(self.root, padding=14, style="Surface.TFrame")
-        panel.grid(row=1, column=0, sticky="ew", padx=18, pady=(8, 10))
-        for col in range(6):
+    def build_model_panel(self):
+        panel = ttk.Frame(self.root, padding=12, style="Surface.TFrame")
+        panel.grid(row=1, column=0, sticky="ew", padx=18, pady=(6, 8))
+        for col in range(12):
             panel.columnconfigure(col, weight=1)
 
-        ttk.Label(panel, text="Entrada", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        self.add_input_row(panel, 1)
+        ttk.Label(panel, text="Configurações do modelo", style="Section.TLabel").grid(
+            row=0,
+            column=0,
+            columnspan=12,
+            sticky="w",
+        )
 
-        ttk.Label(panel, text="Saída", style="Section.TLabel").grid(row=2, column=0, sticky="w", pady=(10, 0))
-        self.add_path_row(panel, 3, self.output_var, self.choose_output, "Pasta de saída")
+        self.add_model_field(panel, 1, 0, "Modelo", self.model_var, width=22)
+        self.add_model_field(panel, 1, 2, "Idioma alvo", self.target_var, width=12)
+        self.add_model_field(panel, 1, 4, "Max chars", self.max_chars_var, width=10)
+        self.add_model_field(panel, 1, 6, "Temperatura", self.temperature_var, width=10)
+        self.add_model_field(panel, 1, 8, "Num ctx", self.num_ctx_var, width=10)
+        self.add_model_field(panel, 1, 10, "Tentativas", self.retries_var, width=10)
 
-        ttk.Label(panel, text="Debug", style="Section.TLabel").grid(row=4, column=0, sticky="w", pady=(10, 0))
-        self.add_path_row(panel, 5, self.debug_var, self.choose_debug, "Pasta para respostas inválidas e erros")
-
-        ttk.Label(panel, text="Glossário / guia de estilo", style="Section.TLabel").grid(row=6, column=0, sticky="w", pady=(10, 0))
-        self.add_path_row(panel, 7, self.glossary_var, self.choose_glossary, "Arquivo .txt opcional com termos e regras de tradução")
-
-        fields = ttk.Frame(panel, style="Surface.TFrame")
-        fields.grid(row=8, column=0, columnspan=6, sticky="ew", pady=(12, 0))
-        for col in range(12):
-            fields.columnconfigure(col, weight=1)
-
-        self.add_labeled_entry(fields, 0, 0, "Modelo", self.model_var)
-        self.add_labeled_entry(fields, 0, 2, "Idioma alvo", self.target_var)
-        self.add_labeled_entry(fields, 0, 4, "Max chars", self.max_chars_var, width=9)
-        self.add_labeled_entry(fields, 0, 6, "Temperatura", self.temperature_var, width=9)
-        self.add_labeled_entry(fields, 0, 8, "Num ctx", self.num_ctx_var, width=9)
-        self.add_labeled_entry(fields, 0, 10, "Tentativas", self.retries_var, width=9)
-
-        actions = ttk.Frame(panel, style="Surface.TFrame")
-        actions.grid(row=9, column=0, columnspan=6, sticky="ew", pady=(12, 0))
-        actions.columnconfigure(0, weight=1)
         self.strict_check = ttk.Checkbutton(
-            actions,
+            panel,
             text="Validação rígida de placeholders",
             variable=self.strict_var,
         )
-        self.strict_check.grid(row=0, column=0, sticky="w")
-        self.start_button = ttk.Button(actions, text="Iniciar tradução", style="Primary.TButton", command=self.start_translation)
-        self.start_button.grid(row=0, column=1, sticky="e")
-        ttk.Button(actions, text="Abrir saída", command=self.open_output).grid(row=0, column=2, sticky="e", padx=(8, 0))
-        ttk.Button(actions, text="Abrir debug", command=self.open_debug).grid(row=0, column=3, sticky="e", padx=(8, 0))
+        self.strict_check.grid(row=3, column=0, columnspan=4, sticky="w", pady=(10, 0))
 
-    def add_path_row(self, parent, row, variable, command, label):
-        entry = ttk.Entry(parent, textvariable=variable)
-        entry.grid(row=row, column=0, columnspan=5, sticky="ew", pady=(4, 0))
-        button = ttk.Button(parent, text="Selecionar", command=command)
-        button.grid(row=row, column=5, sticky="e", padx=(8, 0), pady=(4, 0))
-        entry.configure(width=80)
-        entry.bind("<FocusIn>", lambda _event: self.status_var.set(label))
-
-    def add_input_row(self, parent, row):
-        entry = ttk.Entry(parent, textvariable=self.input_var)
-        entry.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(4, 0))
-        entry.configure(width=80)
-        entry.bind("<FocusIn>", lambda _event: self.status_var.set("Arquivo ou pasta .yml"))
-        ttk.Button(parent, text="Pasta", command=self.choose_input_folder).grid(
-            row=row,
-            column=4,
-            sticky="e",
-            padx=(8, 0),
-            pady=(4, 0),
-        )
-        ttk.Button(parent, text="Arquivo", command=self.choose_input_file).grid(
-            row=row,
-            column=5,
-            sticky="e",
-            padx=(8, 0),
-            pady=(4, 0),
-        )
-
-    def add_labeled_entry(self, parent, row, col, label, variable, width=18):
-        ttk.Label(parent, text=label, style="Surface.TLabel").grid(row=row, column=col, sticky="w", padx=(0, 4))
-        ttk.Entry(parent, textvariable=variable, width=width).grid(row=row, column=col + 1, sticky="ew", padx=(0, 10))
-
-    def build_progress_panel(self):
-        panel = ttk.Frame(self.root, padding=14, style="Surface.TFrame")
-        panel.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 10))
-        panel.columnconfigure(0, weight=1)
-
-        ttk.Label(panel, textvariable=self.status_var, style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(panel, textvariable=self.count_status_var, style="Surface.TLabel").grid(row=0, column=1, sticky="e")
-        self.overall_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
-        self.overall_progress.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 12))
-
-        ttk.Label(panel, textvariable=self.file_status_var, style="Surface.TLabel").grid(row=2, column=0, sticky="w")
-        ttk.Label(panel, textvariable=self.chunk_status_var, style="Surface.TLabel").grid(row=2, column=1, sticky="e")
-        self.file_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
-        self.file_progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(7, 0))
+    def add_model_field(self, parent, row, col, label, variable, width=12):
+        field = ttk.Frame(parent, style="Surface.TFrame")
+        field.grid(row=row, column=col, columnspan=2, sticky="ew", padx=(0, 10), pady=(8, 0))
+        field.columnconfigure(0, weight=1)
+        ttk.Label(field, text=label, style="Surface.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(field, textvariable=variable, width=width).grid(row=1, column=0, sticky="ew", pady=(3, 0))
 
     def build_tabs(self):
         notebook = ttk.Notebook(self.root)
         notebook.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.build_translate_tab(notebook)
+        self.build_sync_tab(notebook)
+        self.build_log_tab(notebook)
+        self.build_error_tab(notebook)
 
+    def build_translate_tab(self, notebook):
+        frame = ttk.Frame(notebook, padding=12)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+
+        form = ttk.Frame(frame, padding=12, style="Surface.TFrame")
+        form.grid(row=0, column=0, sticky="ew")
+        for col in range(6):
+            form.columnconfigure(col, weight=1)
+
+        ttk.Label(form, text="Entrada", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.add_input_row(form, 1)
+
+        ttk.Label(form, text="Saída", style="Section.TLabel").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.add_path_row(form, 3, self.output_var, self.choose_output, "Pasta de saída")
+
+        ttk.Label(form, text="Debug", style="Section.TLabel").grid(row=4, column=0, sticky="w", pady=(10, 0))
+        self.add_path_row(form, 5, self.debug_var, self.choose_debug, "Pasta de debug")
+
+        ttk.Label(form, text="Glossário / guia de estilo", style="Section.TLabel").grid(
+            row=6,
+            column=0,
+            sticky="w",
+            pady=(10, 0),
+        )
+        self.add_path_row(form, 7, self.glossary_var, self.choose_glossary, "Arquivo de glossário")
+
+        actions = ttk.Frame(form, style="Surface.TFrame")
+        actions.grid(row=8, column=0, columnspan=6, sticky="ew", pady=(10, 0))
+        actions.columnconfigure(0, weight=1)
+        ttk.Label(
+            actions,
+            text="Traduz uma pasta ou arquivo .yml para a pasta de saída.",
+            style="Surface.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        self.start_button = ttk.Button(
+            actions,
+            text="Iniciar tradução",
+            style="Primary.TButton",
+            command=self.start_translation,
+        )
+        self.start_button.grid(row=0, column=1, sticky="e")
+        ttk.Button(actions, text="Abrir saída", command=self.open_output).grid(row=0, column=2, sticky="e", padx=(8, 0))
+        ttk.Button(actions, text="Abrir debug", command=self.open_debug).grid(row=0, column=3, sticky="e", padx=(8, 0))
+
+        ttk.Label(
+            frame,
+            text="Use a aba Log para acompanhar detalhes e a aba Erros para revisar falhas.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="nw", pady=(10, 0))
+        notebook.add(frame, text="Traduzir")
+
+    def build_sync_tab(self, notebook):
+        sync_frame = ttk.Frame(notebook, padding=12)
+        sync_frame.columnconfigure(0, weight=1)
+        sync_frame.rowconfigure(2, weight=1)
+
+        form = ttk.Frame(sync_frame, padding=12, style="Surface.TFrame")
+        form.grid(row=0, column=0, sticky="ew")
+        for col in range(6):
+            form.columnconfigure(col, weight=1)
+
+        ttk.Label(form, text="Original atualizado", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.add_sync_path_row(form, 1, self.sync_original_var, self.choose_sync_original, "Pasta original atualizada")
+
+        ttk.Label(form, text="Tradução existente", style="Section.TLabel").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.add_sync_path_row(form, 3, self.sync_translated_var, self.choose_sync_translated, "Pasta traduzida existente")
+
+        ttk.Label(form, text="Saída sincronizada", style="Section.TLabel").grid(row=4, column=0, sticky="w", pady=(10, 0))
+        self.add_sync_path_row(form, 5, self.sync_output_var, self.choose_sync_output, "Pasta de saída sincronizada")
+
+        actions = ttk.Frame(form, style="Surface.TFrame")
+        actions.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(10, 0))
+        actions.columnconfigure(0, weight=1)
+        ttk.Label(
+            actions,
+            text="Compara o original atualizado com a tradução existente e gera uma nova saída sincronizada.",
+            style="Surface.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        self.sync_start_button = ttk.Button(
+            actions,
+            text="Sincronizar tradução",
+            style="Primary.TButton",
+            command=self.start_sync,
+        )
+        self.sync_start_button.grid(row=0, column=1, sticky="e")
+        ttk.Button(actions, text="Abrir saída sincronizada", command=self.open_sync_output).grid(
+            row=0,
+            column=2,
+            sticky="e",
+            padx=(8, 0),
+        )
+
+        ttk.Label(sync_frame, text="Resultado", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(12, 6))
+
+        columns = ("status", "entries", "reused", "history", "source", "output")
+        self.sync_tree = ttk.Treeview(sync_frame, columns=columns, show="headings", selectmode="browse")
+        self.sync_tree.heading("status", text="Status")
+        self.sync_tree.heading("entries", text="Traduzidas")
+        self.sync_tree.heading("reused", text="Reaproveitadas")
+        self.sync_tree.heading("history", text="Sem histórico")
+        self.sync_tree.heading("source", text="Original")
+        self.sync_tree.heading("output", text="Saída")
+        self.sync_tree.column("status", width=120, stretch=False)
+        self.sync_tree.column("entries", width=90, stretch=False)
+        self.sync_tree.column("reused", width=110, stretch=False)
+        self.sync_tree.column("history", width=110, stretch=False)
+        self.sync_tree.column("source", width=300, stretch=True)
+        self.sync_tree.column("output", width=300, stretch=True)
+        self.sync_tree.grid(row=2, column=0, sticky="nsew")
+
+        sync_scroll = ttk.Scrollbar(sync_frame, command=self.sync_tree.yview)
+        self.sync_tree.configure(yscrollcommand=sync_scroll.set)
+        sync_scroll.grid(row=2, column=1, sticky="ns")
+        notebook.add(sync_frame, text="Sincronizar")
+
+    def build_log_tab(self, notebook):
         log_frame = ttk.Frame(notebook, padding=10)
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
@@ -209,12 +277,13 @@ class TranslatorApp:
         log_scroll.grid(row=0, column=1, sticky="ns")
         notebook.add(log_frame, text="Log")
 
+    def build_error_tab(self, notebook):
         error_frame = ttk.Frame(notebook, padding=10)
         error_frame.rowconfigure(1, weight=1)
         error_frame.columnconfigure(0, weight=1)
         ttk.Label(
             error_frame,
-            text="Erros também são gravados em .ollama_debug\\erros_gui.log. Respostas inválidas do modelo ficam na mesma pasta.",
+            text="Erros também são gravados em .ollama_debug\\erros_gui.log. Respostas inválidas ficam na pasta de debug.",
         ).grid(row=0, column=0, sticky="w", pady=(0, 8))
 
         columns = ("time", "phase", "message", "debug")
@@ -241,6 +310,64 @@ class TranslatorApp:
         self.error_detail.configure(state="disabled")
         notebook.add(error_frame, text="Erros")
 
+    def build_progress_panel(self):
+        panel = ttk.Frame(self.root, padding=12, style="Surface.TFrame")
+        panel.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 8))
+        panel.columnconfigure(1, weight=1)
+        panel.columnconfigure(3, weight=0)
+
+        ttk.Label(panel, text="Status", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(panel, textvariable=self.status_var, style="Surface.TLabel").grid(row=0, column=1, sticky="w", padx=(10, 0))
+        ttk.Label(panel, textvariable=self.count_status_var, style="Surface.TLabel").grid(row=0, column=3, sticky="e")
+        self.overall_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
+        self.overall_progress.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(5, 9))
+
+        ttk.Label(panel, text="Arquivo atual", style="Section.TLabel").grid(row=2, column=0, sticky="w")
+        ttk.Label(panel, textvariable=self.file_status_var, style="Surface.TLabel").grid(row=2, column=1, sticky="w", padx=(10, 0))
+        ttk.Label(panel, textvariable=self.chunk_status_var, style="Surface.TLabel").grid(row=2, column=3, sticky="e")
+        self.file_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
+        self.file_progress.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(5, 0))
+
+    def add_path_row(self, parent, row, variable, command, label):
+        entry = ttk.Entry(parent, textvariable=variable)
+        entry.grid(row=row, column=0, columnspan=5, sticky="ew", pady=(4, 0))
+        ttk.Button(parent, text="Selecionar", command=command).grid(
+            row=row,
+            column=5,
+            sticky="e",
+            padx=(8, 0),
+            pady=(4, 0),
+        )
+
+    def add_input_row(self, parent, row):
+        entry = ttk.Entry(parent, textvariable=self.input_var)
+        entry.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        ttk.Button(parent, text="Pasta", command=self.choose_input_folder).grid(
+            row=row,
+            column=4,
+            sticky="e",
+            padx=(8, 0),
+            pady=(4, 0),
+        )
+        ttk.Button(parent, text="Arquivo", command=self.choose_input_file).grid(
+            row=row,
+            column=5,
+            sticky="e",
+            padx=(8, 0),
+            pady=(4, 0),
+        )
+
+    def add_sync_path_row(self, parent, row, variable, command, label):
+        entry = ttk.Entry(parent, textvariable=variable)
+        entry.grid(row=row, column=0, columnspan=5, sticky="ew", pady=(4, 0))
+        ttk.Button(parent, text="Selecionar", command=command).grid(
+            row=row,
+            column=5,
+            sticky="e",
+            padx=(8, 0),
+            pady=(4, 0),
+        )
+
     def choose_input_folder(self):
         path = filedialog.askdirectory(title="Selecionar pasta de entrada")
         if path:
@@ -261,6 +388,21 @@ class TranslatorApp:
         if path:
             self.debug_var.set(path)
 
+    def choose_sync_original(self):
+        path = filedialog.askdirectory(title="Selecionar pasta original atualizada")
+        if path:
+            self.sync_original_var.set(path)
+
+    def choose_sync_translated(self):
+        path = filedialog.askdirectory(title="Selecionar pasta traduzida existente")
+        if path:
+            self.sync_translated_var.set(path)
+
+    def choose_sync_output(self):
+        path = filedialog.askdirectory(title="Selecionar pasta de saída sincronizada")
+        if path:
+            self.sync_output_var.set(path)
+
     def choose_glossary(self):
         path = filedialog.askopenfilename(
             title="Selecionar glossário",
@@ -274,6 +416,9 @@ class TranslatorApp:
 
     def open_debug(self):
         self.open_folder(self.debug_var.get())
+
+    def open_sync_output(self):
+        self.open_folder(self.sync_output_var.get())
 
     def open_folder(self, path):
         target = Path(path).expanduser()
@@ -295,6 +440,23 @@ class TranslatorApp:
         self.set_controls_enabled(False)
         self.status_var.set("Preparando tradução")
         self.worker = threading.Thread(target=self.translation_worker, args=(config,), daemon=True)
+        self.worker.start()
+
+    def start_sync(self):
+        if self.running:
+            return
+
+        try:
+            config = self.read_sync_config()
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+            return
+
+        self.clear_session()
+        self.running = True
+        self.set_controls_enabled(False)
+        self.status_var.set("Preparando sincronização")
+        self.worker = threading.Thread(target=self.sync_worker, args=(config,), daemon=True)
         self.worker.start()
 
     def read_config(self):
@@ -343,6 +505,56 @@ class TranslatorApp:
             "strict_placeholders": self.strict_var.get(),
         }
 
+    def read_sync_config(self):
+        original_root = Path(self.sync_original_var.get()).expanduser().resolve()
+        translated_root = Path(self.sync_translated_var.get()).expanduser().resolve()
+        output_root = Path(self.sync_output_var.get()).expanduser().resolve()
+        debug_dir = Path(self.debug_var.get()).expanduser().resolve()
+
+        if not original_root.exists():
+            raise ValueError(f"Pasta original não encontrada:\n{original_root}")
+        if not translated_root.exists():
+            raise ValueError(f"Pasta traduzida existente não encontrada:\n{translated_root}")
+
+        try:
+            max_chars = int(self.max_chars_var.get())
+            num_ctx = int(self.num_ctx_var.get())
+            retries = int(self.retries_var.get())
+            temperature = float(self.temperature_var.get().replace(",", "."))
+        except ValueError as exc:
+            raise ValueError("Max chars, temperatura, num ctx e tentativas precisam ser números válidos.") from exc
+
+        if max_chars <= 0 or num_ctx <= 0 or retries <= 0:
+            raise ValueError("Max chars, num ctx e tentativas precisam ser maiores que zero.")
+
+        model = self.model_var.get().strip()
+        target_language = self.target_var.get().strip()
+        if not model:
+            raise ValueError("Informe o modelo do Ollama.")
+        if not target_language:
+            raise ValueError("Informe o idioma alvo.")
+
+        try:
+            glossary_text = read_optional_text_file(self.glossary_var.get().strip())
+        except OSError as exc:
+            raise ValueError(str(exc)) from exc
+
+        return {
+            "original_root": original_root,
+            "translated_root": translated_root,
+            "output_root": output_root,
+            "debug_dir": debug_dir,
+            "glossary_path": self.glossary_var.get().strip(),
+            "glossary_text": glossary_text,
+            "model": model,
+            "target_language": target_language,
+            "max_chars": max_chars,
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "retries": retries,
+            "strict_placeholders": self.strict_var.get(),
+        }
+
     def clear_session(self):
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
@@ -360,10 +572,15 @@ class TranslatorApp:
         self.count_status_var.set("0 de 0 arquivos")
         self.chunk_status_var.set("0 de 0 lotes")
         self.file_status_var.set("Nenhum arquivo em andamento")
+        if hasattr(self, "sync_tree"):
+            for item in self.sync_tree.get_children():
+                self.sync_tree.delete(item)
 
     def set_controls_enabled(self, enabled):
         state = "normal" if enabled else "disabled"
         self.start_button.configure(state=state)
+        if hasattr(self, "sync_start_button"):
+            self.sync_start_button.configure(state=state)
 
     def translation_worker(self, config):
         try:
@@ -435,6 +652,61 @@ class TranslatorApp:
             self.queue_error({"phase": "processo", "message": str(exc), "traceback": detail, "debug_path": ""})
             self.event_queue.put(("done", {"ok": False, "message": str(exc)}))
 
+    def sync_worker(self, config):
+        try:
+            self.current_debug_dir = config["debug_dir"]
+            self.error_log_path = self.current_debug_dir / "erros_gui.log"
+            self.current_debug_dir.mkdir(parents=True, exist_ok=True)
+            self.append_error_log("=== Sincronização iniciada em " + self.timestamp() + " ===")
+
+            self.queue_log("Modo: sincronização incremental")
+            self.queue_log(f"Modelo: {config['model']}")
+            self.queue_log(f"Original atualizado: {config['original_root']}")
+            self.queue_log(f"Tradução existente: {config['translated_root']}")
+            self.queue_log(f"Saída sincronizada: {config['output_root']}")
+            if config["glossary_text"]:
+                self.queue_log(f"Glossário: {config['glossary_path']}")
+            self.queue_log(
+                "Validação rígida de placeholders: "
+                + ("ativada" if config["strict_placeholders"] else "desativada")
+            )
+
+            def progress_callback(event):
+                self.event_queue.put(("progress", event))
+
+            def log_callback(message):
+                self.queue_log(message)
+
+            def error_callback(event):
+                self.queue_error(event)
+
+            def result_callback(event):
+                self.event_queue.put(("sync_result", event))
+
+            summary = sync_translation_tree(
+                original_root=config["original_root"],
+                translated_root=config["translated_root"],
+                output_root=config["output_root"],
+                model=config["model"],
+                target_language=config["target_language"],
+                max_chars=config["max_chars"],
+                temperature=config["temperature"],
+                num_ctx=config["num_ctx"],
+                retries=config["retries"],
+                debug_dir=config["debug_dir"],
+                strict_placeholders=config["strict_placeholders"],
+                glossary_text=config["glossary_text"],
+                progress_callback=progress_callback,
+                log_callback=log_callback,
+                error_callback=error_callback,
+                result_callback=result_callback,
+            )
+            self.event_queue.put(("done", {"ok": True, "summary": summary}))
+        except Exception as exc:
+            detail = traceback.format_exc()
+            self.queue_error({"phase": "sincronizacao", "message": str(exc), "traceback": detail, "debug_path": ""})
+            self.event_queue.put(("done", {"ok": False, "message": str(exc)}))
+
     def queue_log(self, message):
         self.event_queue.put(("log", {"message": message}))
 
@@ -484,6 +756,8 @@ class TranslatorApp:
             self.append_log(payload["message"])
         elif kind == "error":
             self.add_error(payload)
+        elif kind == "sync_result":
+            self.add_sync_result(payload)
         elif kind == "done":
             self.running = False
             self.set_controls_enabled(True)
@@ -491,6 +765,15 @@ class TranslatorApp:
                 self.status_var.set("Concluído")
                 self.overall_progress["value"] = 100
                 self.file_progress["value"] = 100
+                if payload.get("summary"):
+                    summary = payload["summary"]
+                    self.append_log(
+                        "\nResumo: "
+                        f"{summary.get('new_files', 0)} novos, "
+                        f"{summary.get('updated_files', 0)} atualizados, "
+                        f"{summary.get('unchanged_files', 0)} reaproveitados, "
+                        f"{summary.get('obsolete_files', 0)} obsoletos reportados."
+                    )
                 self.append_log("\nConcluído.")
             else:
                 self.status_var.set("Interrompido por erro")
@@ -501,6 +784,15 @@ class TranslatorApp:
         input_file = event.get("input_file", "")
         if input_file:
             self.file_status_var.set(Path(input_file).name)
+
+        if phase == "sync_started":
+            self.total_files = int(event.get("files_total") or 0)
+            self.completed_files = 0
+            self.status_var.set("Sincronização em andamento")
+            self.count_status_var.set(f"0 de {self.total_files} arquivos")
+            self.overall_progress["value"] = 0
+            self.file_progress["value"] = 0
+            return
 
         chunks_total = int(event.get("chunks_total") or 0)
         chunk_number = int(event.get("chunk_number") or 0)
@@ -518,6 +810,8 @@ class TranslatorApp:
                 self.file_progress["value"] = (chunk_number / chunks_total) * 100
         elif phase == "file_saved":
             self.file_progress["value"] = 100
+            if event.get("file_index"):
+                self.completed_files = int(event.get("file_index") or self.completed_files)
 
         self.update_overall_progress(current_file_index=int(event.get("file_index") or 0))
 
@@ -553,6 +847,19 @@ class TranslatorApp:
         self.error_tree.selection_set(item_id)
         self.error_tree.focus(item_id)
         self.show_error_detail(event)
+
+    def add_sync_result(self, event):
+        if not hasattr(self, "sync_tree"):
+            return
+        values = (
+            event.get("status", ""),
+            event.get("new_or_changed_entries", 0),
+            event.get("reused_entries", 0),
+            event.get("without_history", 0),
+            event.get("source", ""),
+            event.get("output", ""),
+        )
+        self.sync_tree.insert("", "end", values=values)
 
     def show_selected_error(self, _event):
         selected = self.error_tree.selection()

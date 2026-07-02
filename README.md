@@ -39,6 +39,38 @@ Na interface, selecione:
 - `Modelo`: nome do modelo instalado no Ollama.
 - `Max chars`, `Temperatura` e `Tentativas`: parâmetros da tradução.
 
+## Sincronizar uma tradução existente
+
+A interface gráfica também tem a aba `Sincronizar`.
+
+Ela serve para comparar uma pasta original atualizada com uma pasta já traduzida e gerar uma nova saída sincronizada. Isso é útil quando o mod/jogo original recebeu atualização e a tradução precisa acompanhar.
+
+Na aba `Sincronizar`, selecione:
+
+- `Original atualizado`: pasta atual do mod/jogo em inglês ou outro idioma original.
+- `Tradução existente`: pasta traduzida que será usada como base.
+- `Saída sincronizada`: pasta onde a versão atualizada será gerada.
+
+O sincronizador:
+
+- cria arquivos traduzidos para arquivos novos;
+- traduz entradas novas;
+- traduz entradas alteradas quando existe histórico no manifesto;
+- reaproveita traduções existentes quando a chave não mudou;
+- reconstrói a estrutura de saída a partir da estrutura original atual;
+- tenta reaproveitar traduções de arquivos que parecem ter sido movidos ou renomeados;
+- gera relatório de arquivos traduzidos que não existem mais no original atual.
+
+Depois de cada sincronização, ele salva um manifesto:
+
+```text
+.traducao_sync_manifest.json
+```
+
+Esse manifesto permite detectar, nas próximas execuções, quais linhas existentes mudaram no original e precisam ser traduzidas de novo.
+
+Importante: na primeira sincronização de uma tradução antiga que ainda não tem manifesto, o script consegue identificar arquivos/linhas novas e reaproveitar traduções por chave, mas não tem como saber com certeza se uma linha antiga do original mudou antes do manifesto existir. A partir da primeira saída sincronizada, essa detecção passa a funcionar.
+
 ## Uso pelo terminal
 
 ```powershell
