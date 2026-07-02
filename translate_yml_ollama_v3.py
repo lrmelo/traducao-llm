@@ -658,10 +658,27 @@ def translate_chunk_with_fallback(
         )
 
 
+def escape_yaml_inner_quotes(text: str) -> str:
+    result = []
+    for i, char in enumerate(text):
+        if char == '"':
+            backslashes = 0
+            j = i - 1
+            while j >= 0 and text[j] == "\\":
+                backslashes += 1
+                j -= 1
+
+            if backslashes % 2 == 0:
+                result.append("\\")
+
+        result.append(char)
+
+    return "".join(result)
+
+
 def sanitize_for_yaml_value(text: str) -> str:
     text = text.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
-    text = text.replace('"', '\\"')
-    return text
+    return escape_yaml_inner_quotes(text)
 
 
 def replace_entries(lines, entries, translations):
