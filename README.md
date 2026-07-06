@@ -8,7 +8,7 @@ Ela foi pensada principalmente para arquivos de localização de jogos e mods, c
 
 - Traduz uma pasta ou um arquivo `.yml`.
 - Mantém a mesma estrutura de pastas na saída.
-- Mostra progresso, log e erros em uma interface gráfica.
+- Mostra porcentagem de tradução, log e erros em uma interface gráfica.
 - Reaproveita traduções existentes ao sincronizar uma tradução antiga com um original atualizado.
 - Gera relatórios de debug quando o modelo retorna algo inválido ou suspeito.
 

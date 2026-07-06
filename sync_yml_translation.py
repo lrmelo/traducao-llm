@@ -5,6 +5,7 @@ from pathlib import Path
 
 from translate_yml_ollama_v3 import (
     UNTRANSLATED_RETRY_INSTRUCTION,
+    attach_translation_line_counts,
     deduplicate_entries,
     emit_error,
     emit_progress,
@@ -20,6 +21,7 @@ from translate_yml_ollama_v3 import (
     transform_header,
     transform_output_path,
     translate_chunk_with_fallback,
+    translated_line_count_for_chunk,
     write_text_preserve_bom,
 )
 
@@ -157,6 +159,64 @@ def find_best_translated_candidate(source_keys, translated_key_sets):
     return None, best_overlap, best_ratio
 
 
+def count_sync_entries_to_translate(
+    source_files,
+    input_root,
+    translated_root,
+    target_language,
+    translated_index,
+    translated_key_sets,
+    previous_manifest,
+):
+    total = 0
+
+    for source_file in source_files:
+        source_text, _source_bom = read_text_preserve_bom(source_file)
+        source_lines = source_text.splitlines(True)
+        source_entries = extract_keyed_entries(source_lines)
+        source_key_set = {entry["key"] for entry in source_entries}
+
+        expected_existing_file = transform_output_path(source_file, input_root, translated_root, target_language)
+        expected_existing_rel = path_key(expected_existing_file, translated_root)
+
+        base_file = None
+        base_rel = ""
+
+        if expected_existing_rel in translated_index:
+            base_file = translated_index[expected_existing_rel]
+            base_rel = expected_existing_rel
+        else:
+            candidate, _overlap, _ratio = find_best_translated_candidate(source_key_set, translated_key_sets)
+            if candidate is not None:
+                base_file = candidate
+                base_rel = path_key(candidate, translated_root)
+
+        translated_by_key = {}
+        old_file_state = previous_manifest.get("files", {}).get(base_rel, {})
+        old_entries_state = old_file_state.get("entries", {})
+
+        if base_file and base_file.exists():
+            base_text, _base_bom = read_text_preserve_bom(base_file)
+            translated_by_key = keyed_text_map(base_text.splitlines(True))
+
+        for entry in source_entries:
+            key = entry["key"]
+            existing_translation = translated_by_key.get(key)
+            old_hash = old_entries_state.get(key, {}).get("source_hash")
+
+            if existing_translation is None:
+                total += 1
+                continue
+
+            if old_hash is None:
+                continue
+
+            if old_hash != text_hash(entry["text"]):
+                total += 1
+
+    return total
+
+
 def translate_entries_for_sync(
     entries,
     model,
@@ -176,6 +236,7 @@ def translate_entries_for_sync(
         return {}
 
     unique_entries, entry_to_unique_index = deduplicate_entries(entries)
+    attach_translation_line_counts(unique_entries, entry_to_unique_index)
     chunks = make_chunks(unique_entries, max_chars=max_chars)
     translations_by_index = {}
 
@@ -189,6 +250,7 @@ def translate_entries_for_sync(
     )
 
     for chunk_number, chunk in enumerate(chunks, start=1):
+        translated_entries_in_chunk = translated_line_count_for_chunk(chunk)
         log_message(
             f"  Sincronização: traduzindo lote {chunk_number}/{len(chunks)} com {len(chunk)} itens...",
             log_callback,
@@ -200,6 +262,7 @@ def translate_entries_for_sync(
             chunk_number=chunk_number,
             chunks_total=len(chunks),
             items_in_chunk=len(chunk),
+            translated_entries_in_chunk=translated_entries_in_chunk,
             entries_total=len(entries),
             unique_entries_total=len(unique_entries),
         )
@@ -226,6 +289,7 @@ def translate_entries_for_sync(
             chunk_number=chunk_number,
             chunks_total=len(chunks),
             items_in_chunk=len(chunk),
+            translated_entries_in_chunk=translated_entries_in_chunk,
             entries_total=len(entries),
             unique_entries_total=len(unique_entries),
         )
@@ -333,6 +397,15 @@ def sync_translation_tree(
     }
 
     translated_index, translated_key_sets = build_translated_file_index(translated_root)
+    translation_entries_total = count_sync_entries_to_translate(
+        source_files=source_files,
+        input_root=input_root,
+        translated_root=translated_root,
+        target_language=target_language,
+        translated_index=translated_index,
+        translated_key_sets=translated_key_sets,
+        previous_manifest=previous_manifest,
+    )
     used_translated_keys = set()
     summary = {
         "source_files": len(source_files),
@@ -347,7 +420,12 @@ def sync_translation_tree(
         "obsolete_files": 0,
     }
 
-    emit_progress(progress_callback, phase="sync_started", files_total=len(source_files))
+    emit_progress(
+        progress_callback,
+        phase="sync_started",
+        files_total=len(source_files),
+        translation_entries_total=translation_entries_total,
+    )
     log_message(f"Sincronização: arquivos originais encontrados: {len(source_files)}", log_callback)
 
     for file_index, source_file in enumerate(source_files, start=1):

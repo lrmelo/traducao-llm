@@ -113,6 +113,12 @@ def deduplicate_entries(entries):
     return unique_entries, entry_to_unique_index
 
 
+def attach_translation_line_counts(unique_entries, entry_to_unique_index):
+    counts = Counter(entry_to_unique_index)
+    for unique_index, entry in enumerate(unique_entries):
+        entry["_translation_line_count"] = counts[unique_index]
+
+
 def read_optional_text_file(path):
     if not path:
         return ""
@@ -286,6 +292,7 @@ def make_chunks(entries, max_chars):
             "text": masked_text,
             "_original_text": entry["text"],
             "_tokens": tokens,
+            "_translation_line_count": int(entry.get("_translation_line_count", 1)),
         }
         item_chars = len(masked_text)
 
@@ -301,6 +308,10 @@ def make_chunks(entries, max_chars):
         chunks.append(current)
 
     return chunks
+
+
+def translated_line_count_for_chunk(chunk):
+    return sum(int(item.get("_translation_line_count", 1)) for item in chunk)
 
 
 def strip_thinking_and_fences(text: str) -> str:
@@ -756,6 +767,7 @@ def translate_file(
     lines = text.splitlines(True)
     entries = extract_entries(lines)
     unique_entries, entry_to_unique_index = deduplicate_entries(entries)
+    attach_translation_line_counts(unique_entries, entry_to_unique_index)
 
     log_message(f"  Entradas traduzíveis encontradas: {len(entries)}", log_callback)
     if len(unique_entries) != len(entries):
@@ -804,6 +816,7 @@ def translate_file(
     translations_by_index = {}
 
     for chunk_number, chunk in enumerate(chunks, start=1):
+        translated_entries_in_chunk = translated_line_count_for_chunk(chunk)
         log_message(f"  Traduzindo lote {chunk_number}/{len(chunks)} com {len(chunk)} itens...", log_callback)
         emit_progress(
             progress_callback,
@@ -813,6 +826,7 @@ def translate_file(
             chunk_number=chunk_number,
             chunks_total=len(chunks),
             items_in_chunk=len(chunk),
+            translated_entries_in_chunk=translated_entries_in_chunk,
             entries_total=len(entries),
             unique_entries_total=len(unique_entries),
         )
@@ -838,6 +852,7 @@ def translate_file(
             chunk_number=chunk_number,
             chunks_total=len(chunks),
             items_in_chunk=len(chunk),
+            translated_entries_in_chunk=translated_entries_in_chunk,
             entries_total=len(entries),
             unique_entries_total=len(unique_entries),
         )

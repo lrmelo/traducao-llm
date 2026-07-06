@@ -8,7 +8,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from sync_yml_translation import sync_translation_tree
-from translate_yml_ollama_v3 import DEFAULT_TARGET_LANGUAGE, read_optional_text_file, translate_file
+from translate_yml_ollama_v3 import (
+    DEFAULT_TARGET_LANGUAGE,
+    extract_entries,
+    read_optional_text_file,
+    read_text_preserve_bom,
+    translate_file,
+)
 
 
 APP_TITLE = "Tradutor YML Ollama"
@@ -49,6 +55,9 @@ class TranslatorApp:
         self.file_status_var = tk.StringVar(value="Nenhum arquivo em andamento")
         self.count_status_var = tk.StringVar(value="0 de 0 arquivos")
         self.chunk_status_var = tk.StringVar(value="0 de 0 lotes")
+        self.translation_progress_var = tk.StringVar(value="0% - 0 de 0 linhas")
+        self.total_translation_entries = 0
+        self.completed_translation_entries = 0
 
         self.configure_style()
         self.build_ui()
@@ -319,12 +328,15 @@ class TranslatorApp:
         ttk.Label(panel, text="Status", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(panel, textvariable=self.status_var, style="Surface.TLabel").grid(row=0, column=1, sticky="w", padx=(10, 0))
         ttk.Label(panel, textvariable=self.count_status_var, style="Surface.TLabel").grid(row=0, column=3, sticky="e")
-        self.overall_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
-        self.overall_progress.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(5, 9))
 
-        ttk.Label(panel, text="Arquivo atual", style="Section.TLabel").grid(row=2, column=0, sticky="w")
-        ttk.Label(panel, textvariable=self.file_status_var, style="Surface.TLabel").grid(row=2, column=1, sticky="w", padx=(10, 0))
-        ttk.Label(panel, textvariable=self.chunk_status_var, style="Surface.TLabel").grid(row=2, column=3, sticky="e")
+        ttk.Label(panel, text="Tradução", style="Section.TLabel").grid(row=1, column=0, sticky="w", pady=(7, 0))
+        self.overall_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
+        self.overall_progress.grid(row=1, column=1, sticky="ew", padx=(10, 10), pady=(7, 0))
+        ttk.Label(panel, textvariable=self.translation_progress_var, style="Surface.TLabel").grid(row=1, column=3, sticky="e", pady=(7, 0))
+
+        ttk.Label(panel, text="Arquivo atual", style="Section.TLabel").grid(row=2, column=0, sticky="w", pady=(9, 0))
+        ttk.Label(panel, textvariable=self.file_status_var, style="Surface.TLabel").grid(row=2, column=1, sticky="w", padx=(10, 0), pady=(9, 0))
+        ttk.Label(panel, textvariable=self.chunk_status_var, style="Surface.TLabel").grid(row=2, column=3, sticky="e", pady=(9, 0))
         self.file_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
         self.file_progress.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(5, 0))
 
@@ -569,8 +581,11 @@ class TranslatorApp:
         self.file_progress["value"] = 0
         self.completed_files = 0
         self.total_files = 0
+        self.completed_translation_entries = 0
+        self.total_translation_entries = 0
         self.count_status_var.set("0 de 0 arquivos")
         self.chunk_status_var.set("0 de 0 lotes")
+        self.translation_progress_var.set("0% - 0 de 0 linhas")
         self.file_status_var.set("Nenhum arquivo em andamento")
         if hasattr(self, "sync_tree"):
             for item in self.sync_tree.get_children():
@@ -581,6 +596,13 @@ class TranslatorApp:
         self.start_button.configure(state=state)
         if hasattr(self, "sync_start_button"):
             self.sync_start_button.configure(state=state)
+
+    def count_translatable_entries(self, files):
+        total = 0
+        for file in files:
+            text, _bom = read_text_preserve_bom(file)
+            total += len(extract_entries(text.splitlines(True)))
+        return total
 
     def translation_worker(self, config):
         try:
@@ -600,11 +622,22 @@ class TranslatorApp:
             if not files:
                 raise RuntimeError("Nenhum arquivo .yml encontrado.")
 
-            self.event_queue.put(("init", {"total_files": len(files), "input_path": str(input_path)}))
+            total_translation_entries = self.count_translatable_entries(files)
+            self.event_queue.put(
+                (
+                    "init",
+                    {
+                        "total_files": len(files),
+                        "input_path": str(input_path),
+                        "translation_entries_total": total_translation_entries,
+                    },
+                )
+            )
             self.queue_log(f"Modelo: {config['model']}")
             self.queue_log(f"Entrada: {input_path}")
             self.queue_log(f"Saída: {config['output_root']}")
             self.queue_log(f"Arquivos encontrados: {len(files)}")
+            self.queue_log(f"Entradas traduzíveis encontradas: {total_translation_entries}")
             if config["glossary_text"]:
                 self.queue_log(f"Glossário: {config['glossary_path']}")
             self.queue_log(
@@ -740,6 +773,7 @@ class TranslatorApp:
         if kind == "init":
             self.total_files = payload["total_files"]
             self.completed_files = 0
+            self.set_translation_total(int(payload.get("translation_entries_total") or 0))
             self.count_status_var.set(f"0 de {self.total_files} arquivos")
             self.status_var.set("Tradução em andamento")
         elif kind == "file_index":
@@ -763,7 +797,10 @@ class TranslatorApp:
             self.set_controls_enabled(True)
             if payload.get("ok"):
                 self.status_var.set("Concluído")
-                self.overall_progress["value"] = 100
+                self.completed_translation_entries = self.total_translation_entries
+                self.update_translation_progress()
+                self.completed_files = self.total_files
+                self.update_overall_progress()
                 self.file_progress["value"] = 100
                 if payload.get("summary"):
                     summary = payload["summary"]
@@ -779,6 +816,34 @@ class TranslatorApp:
                 self.status_var.set("Interrompido por erro")
                 self.append_log("\nERRO: " + payload.get("message", "Falha desconhecida"))
 
+    def set_translation_total(self, total):
+        self.total_translation_entries = max(int(total), 0)
+        self.completed_translation_entries = 0
+        self.update_translation_progress()
+
+    def add_completed_translation_entries(self, count):
+        if count <= 0:
+            return
+        self.completed_translation_entries += int(count)
+        if self.total_translation_entries:
+            self.completed_translation_entries = min(
+                self.completed_translation_entries,
+                self.total_translation_entries,
+            )
+        self.update_translation_progress()
+
+    def update_translation_progress(self):
+        total = self.total_translation_entries
+        completed = self.completed_translation_entries
+        if total <= 0:
+            self.overall_progress["value"] = 0
+            self.translation_progress_var.set("0% - 0 de 0 linhas")
+            return
+
+        percentage = min((completed / total) * 100, 100)
+        self.overall_progress["value"] = percentage
+        self.translation_progress_var.set(f"{percentage:.1f}% - {completed} de {total} linhas")
+
     def apply_progress(self, event):
         phase = event.get("phase")
         input_file = event.get("input_file", "")
@@ -788,9 +853,9 @@ class TranslatorApp:
         if phase == "sync_started":
             self.total_files = int(event.get("files_total") or 0)
             self.completed_files = 0
+            self.set_translation_total(int(event.get("translation_entries_total") or 0))
             self.status_var.set("Sincronização em andamento")
             self.count_status_var.set(f"0 de {self.total_files} arquivos")
-            self.overall_progress["value"] = 0
             self.file_progress["value"] = 0
             return
 
@@ -808,6 +873,9 @@ class TranslatorApp:
             self.chunk_status_var.set(f"{chunk_number} de {chunks_total} lotes")
             if chunks_total:
                 self.file_progress["value"] = (chunk_number / chunks_total) * 100
+            self.add_completed_translation_entries(
+                int(event.get("translated_entries_in_chunk") or event.get("items_in_chunk") or 0)
+            )
         elif phase == "file_saved":
             self.file_progress["value"] = 100
             if event.get("file_index"):
@@ -817,13 +885,12 @@ class TranslatorApp:
 
     def update_overall_progress(self, current_file_index=None):
         if not self.total_files:
-            self.overall_progress["value"] = 0
+            self.count_status_var.set("0 de 0 arquivos")
             return
         done = self.completed_files
         if current_file_index:
             done = max(done, current_file_index - 1)
-        self.overall_progress["value"] = (done / self.total_files) * 100
-        self.count_status_var.set(f"{self.completed_files} de {self.total_files} arquivos")
+        self.count_status_var.set(f"{done} de {self.total_files} arquivos")
 
     def append_log(self, message):
         self.log_text.configure(state="normal")
