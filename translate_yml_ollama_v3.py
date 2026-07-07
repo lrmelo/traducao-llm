@@ -10,6 +10,9 @@ from pathlib import Path
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_TARGET_LANGUAGE = "spanish"
+RECOVERABLE_FILE_ATTEMPTS = 3
+RECOVERABLE_FILE_RETRY_BASE_DELAY = 15
+RECOVERABLE_FILE_RETRY_MAX_DELAY = 60
 HEADER_RE = re.compile(r'^(\s*)l_[A-Za-z0-9_]+:(\s*)$')
 
 # Tokens que NUNCA devem ser traduzidos/removidos.
@@ -324,21 +327,55 @@ def save_problematic_line_report(debug_dir: Path, input_file, item, error):
     return path
 
 
-def is_systemic_ollama_failure(error):
+def is_transient_ollama_failure(error):
     message = str(error).lower()
     patterns = [
         "urlopen error",
         "connection refused",
+        "connection reset",
+        "connection aborted",
         "timed out",
         "timeout",
-        "http error",
-        "model not found",
-        "not found",
+        "remote end closed connection",
+        "forcibly closed",
+        "broken pipe",
+        "incomplete read",
+        "temporarily unavailable",
+        "internal server error",
+        "server error",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "http error 500",
+        "http error 502",
+        "http error 503",
+        "http error 504",
+        "llama runner process has terminated",
+        "runner process has terminated",
+        "process has terminated",
+        "process exited",
+        "exit status",
         "no such host",
         "actively refused",
+        "winerror 10053",
+        "winerror 10054",
         "winerror 10061",
     ]
     return any(pattern in message for pattern in patterns)
+
+
+def is_systemic_ollama_failure(error):
+    message = str(error).lower()
+    non_item_patterns = [
+        "http error",
+        "model not found",
+        "not found",
+    ]
+    return is_transient_ollama_failure(error) or any(pattern in message for pattern in non_item_patterns)
+
+
+def recoverable_file_retry_delay(attempt):
+    return min(RECOVERABLE_FILE_RETRY_BASE_DELAY * attempt, RECOVERABLE_FILE_RETRY_MAX_DELAY)
 
 
 def make_chunks(entries, max_chars):
@@ -586,14 +623,31 @@ Entrada:
             )
             attempt_user_prompt = user_prompt
             if last_error is not None:
-                retry_feedback = build_retry_feedback(last_error)
-                attempt_user_prompt = user_prompt.replace(
-                    "\nEntrada:\n",
-                    f"\n{retry_feedback}\n\nEntrada:\n",
-                )
-                log_message(
-                    f"    {context_label}: tentativa {attempt}/{retries} usando feedback do erro anterior.",
-                    log_callback,
+                if is_transient_ollama_failure(last_error):
+                    log_message(
+                        f"    {context_label}: tentativa {attempt}/{retries} após erro de conexão/Ollama. "
+                        "Reenviando o mesmo lote.",
+                        log_callback,
+                    )
+                else:
+                    retry_feedback = build_retry_feedback(last_error)
+                    attempt_user_prompt = user_prompt.replace(
+                        "\nEntrada:\n",
+                        f"\n{retry_feedback}\n\nEntrada:\n",
+                    )
+                    log_message(
+                        f"    {context_label}: tentativa {attempt}/{retries} usando feedback do erro anterior.",
+                        log_callback,
+                    )
+
+            if attempt > 1 and is_transient_ollama_failure(last_error):
+                emit_progress(
+                    progress_callback,
+                    phase="ollama_reconnect_attempt",
+                    input_file=str(input_file) if input_file else "",
+                    context_label=context_label,
+                    attempt=attempt,
+                    retries=retries,
                 )
 
             payload = {
@@ -681,7 +735,25 @@ Entrada:
                 context_label=context_label,
                 debug_path=str(debug_path) if debug_path else "",
             )
-            time.sleep(2)
+            if attempt < retries:
+                if is_transient_ollama_failure(e):
+                    wait_seconds = min(5 * attempt, 30)
+                    log_message(
+                        f"    {context_label}: aguardando {wait_seconds}s antes de reenviar ao Ollama.",
+                        log_callback,
+                    )
+                    emit_progress(
+                        progress_callback,
+                        phase="ollama_retry_wait",
+                        input_file=str(input_file) if input_file else "",
+                        context_label=context_label,
+                        attempt=attempt,
+                        retries=retries,
+                        wait_seconds=wait_seconds,
+                    )
+                else:
+                    wait_seconds = 2
+                time.sleep(wait_seconds)
 
     raise RuntimeError(f"{context_label} falhou após {pt_count(retries, 'tentativa', 'tentativas')}. Último erro: {last_error}")
 
@@ -1123,6 +1195,79 @@ def translate_file(
     return output_file
 
 
+def translate_file_with_recovery(
+    input_file,
+    input_root,
+    output_root,
+    model,
+    target_language,
+    max_chars,
+    temperature,
+    num_ctx,
+    retries,
+    debug_dir,
+    strict_placeholders,
+    glossary_text="",
+    progress_callback=None,
+    log_callback=None,
+    error_callback=None,
+    file_number=None,
+    total_files=None,
+    recoverable_attempts=RECOVERABLE_FILE_ATTEMPTS,
+):
+    for file_attempt in range(1, recoverable_attempts + 1):
+        try:
+            return translate_file(
+                input_file=input_file,
+                input_root=input_root,
+                output_root=output_root,
+                model=model,
+                target_language=target_language,
+                max_chars=max_chars,
+                temperature=temperature,
+                num_ctx=num_ctx,
+                retries=retries,
+                debug_dir=debug_dir,
+                strict_placeholders=strict_placeholders,
+                glossary_text=glossary_text,
+                progress_callback=progress_callback,
+                log_callback=log_callback,
+                error_callback=error_callback,
+                file_number=file_number,
+                total_files=total_files,
+            )
+        except Exception as e:
+            if not is_transient_ollama_failure(e) or file_attempt >= recoverable_attempts:
+                raise
+
+            wait_seconds = recoverable_file_retry_delay(file_attempt)
+            log_message(
+                f"  Recuperação do arquivo: erro transitório do Ollama/conexão. "
+                f"Tentando novamente o arquivo em {wait_seconds}s "
+                f"({file_attempt + 1}/{recoverable_attempts}). Motivo: {compact_log_text(e)}",
+                log_callback,
+            )
+            emit_error(
+                error_callback,
+                phase="file_retry",
+                message=str(e),
+                input_file=str(input_file),
+                attempt=file_attempt,
+                retries=recoverable_attempts,
+            )
+            emit_progress(
+                progress_callback,
+                phase="file_retry_wait",
+                input_file=str(input_file),
+                file_index=file_number,
+                total_files=total_files,
+                attempt=file_attempt,
+                retries=recoverable_attempts,
+                wait_seconds=wait_seconds,
+            )
+            time.sleep(wait_seconds)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Traduz arquivos .yml de localização usando Ollama local.")
     parser.add_argument("--input", required=True, help="Pasta ou arquivo .yml de entrada.")
@@ -1183,9 +1328,11 @@ def main():
     if glossary_text:
         print(f"Glossário: {Path(args.glossary).resolve()}")
 
+    failed_files = []
+
     for file_number, file in enumerate(files, start=1):
         try:
-            translate_file(
+            translate_file_with_recovery(
                 input_file=file,
                 input_root=input_root,
                 output_root=output_root,
@@ -1202,12 +1349,27 @@ def main():
                 total_files=len(files),
             )
         except Exception as e:
+            if is_transient_ollama_failure(e):
+                failed_files.append((file, e))
+                print("\n=== Arquivo ignorado após recuperação ===")
+                print(f"Arquivo: {file}")
+                print(f"Motivo: {e}")
+                print("Ação: a tradução continuará nos próximos arquivos.")
+                continue
+
             print("\n=== Interrompido por erro ===")
             print(f"Arquivo: {file}")
             print(f"Motivo: {e}")
             print("Ação: o processo foi interrompido para evitar arquivo incompleto ou com placeholders quebrados.")
             print("Dica: se o erro for de lote grande, reduza --max-chars para 1500 ou 1000 e rode novamente.")
             sys.exit(1)
+
+    if failed_files:
+        print("\n=== Tradução concluída com falhas ===")
+        print(f"Arquivos não traduzidos: {len(failed_files)}")
+        for file, error in failed_files:
+            print(f"- {file}: {compact_log_text(error)}")
+        sys.exit(1)
 
     print("\n=== Tradução concluída ===")
 

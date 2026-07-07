@@ -11,9 +11,10 @@ from sync_yml_translation import sync_translation_tree
 from translate_yml_ollama_v3 import (
     DEFAULT_TARGET_LANGUAGE,
     extract_entries,
+    is_transient_ollama_failure,
     read_optional_text_file,
     read_text_preserve_bom,
-    translate_file,
+    translate_file_with_recovery,
 )
 
 
@@ -63,6 +64,7 @@ class TranslatorApp:
         self.problem_summary_var = tk.StringVar(value="Retries: 0 | Divisões: 0 | Ignoradas: 0 | Suspeitos: 0")
         self.total_translation_entries = 0
         self.completed_translation_entries = 0
+        self.current_file_progress_start = 0
         self.retry_count = 0
         self.batch_split_count = 0
         self.skipped_line_count = 0
@@ -655,6 +657,7 @@ class TranslatorApp:
         self.total_files = 0
         self.completed_translation_entries = 0
         self.total_translation_entries = 0
+        self.current_file_progress_start = 0
         self.retry_count = 0
         self.batch_split_count = 0
         self.skipped_line_count = 0
@@ -727,6 +730,7 @@ class TranslatorApp:
                 + ("ativada" if config["strict_placeholders"] else "desativada")
             )
 
+            failed_files = []
             for index, file in enumerate(files, start=1):
                 self.event_queue.put(("file_index", {"index": index, "total_files": len(files), "file": str(file)}))
 
@@ -742,28 +746,57 @@ class TranslatorApp:
                     event["input_file"] = str(file_path)
                     self.queue_error(event)
 
-                translate_file(
-                    input_file=file,
-                    input_root=input_root,
-                    output_root=config["output_root"],
-                    model=config["model"],
-                    target_language=config["target_language"],
-                    max_chars=config["max_chars"],
-                    temperature=config["temperature"],
-                    num_ctx=config["num_ctx"],
-                    retries=config["retries"],
-                    debug_dir=config["debug_dir"],
-                    strict_placeholders=config["strict_placeholders"],
-                    glossary_text=config["glossary_text"],
-                    progress_callback=progress_callback,
-                    log_callback=log_callback,
-                    error_callback=error_callback,
-                    file_number=index,
-                    total_files=len(files),
-                )
+                try:
+                    translate_file_with_recovery(
+                        input_file=file,
+                        input_root=input_root,
+                        output_root=config["output_root"],
+                        model=config["model"],
+                        target_language=config["target_language"],
+                        max_chars=config["max_chars"],
+                        temperature=config["temperature"],
+                        num_ctx=config["num_ctx"],
+                        retries=config["retries"],
+                        debug_dir=config["debug_dir"],
+                        strict_placeholders=config["strict_placeholders"],
+                        glossary_text=config["glossary_text"],
+                        progress_callback=progress_callback,
+                        log_callback=log_callback,
+                        error_callback=error_callback,
+                        file_number=index,
+                        total_files=len(files),
+                    )
+                except Exception as exc:
+                    if not is_transient_ollama_failure(exc):
+                        raise
+
+                    failed_files.append({"file": str(file), "message": str(exc)})
+                    self.queue_log(
+                        "\nArquivo ignorado após tentativas de recuperação: "
+                        f"{file}\nMotivo: {exc}\nAção: a tradução continuará nos próximos arquivos."
+                    )
+                    self.queue_error(
+                        {
+                            "phase": "file_skipped_after_recovery",
+                            "message": str(exc),
+                            "input_file": str(file),
+                            "debug_path": "",
+                        }
+                    )
+                    self.event_queue.put(
+                        (
+                            "progress",
+                            {
+                                "phase": "file_failed",
+                                "file_index": index,
+                                "total_files": len(files),
+                                "input_file": str(file),
+                            },
+                        )
+                    )
                 self.event_queue.put(("file_done", {"index": index, "total_files": len(files), "file": str(file)}))
 
-            self.event_queue.put(("done", {"ok": True}))
+            self.event_queue.put(("done", {"ok": True, "failed_files": failed_files}))
         except Exception as exc:
             detail = traceback.format_exc()
             self.queue_error({"phase": "processo", "message": str(exc), "traceback": detail, "debug_path": ""})
@@ -869,6 +902,7 @@ class TranslatorApp:
             self.file_progress["value"] = 0
             self.chunk_status_var.set("0 de 0 lotes")
             self.attempt_status_var.set("Tentativa: -")
+            self.current_file_progress_start = self.completed_translation_entries
             self.set_last_action(f"Iniciando arquivo {payload.get('index')}/{payload.get('total_files')}: {file_name}.")
         elif kind == "progress":
             self.apply_progress(payload)
@@ -885,24 +919,37 @@ class TranslatorApp:
             self.running = False
             self.set_controls_enabled(True)
             if payload.get("ok"):
-                self.status_var.set("Concluído")
-                self.completed_translation_entries = self.total_translation_entries
-                self.update_translation_progress()
+                failed_files = payload.get("failed_files") or []
+                summary = payload.get("summary") or {}
+                failed_count = len(failed_files) or int(summary.get("failed_files") or 0)
+                if failed_count:
+                    self.status_var.set("Concluído com falhas")
+                else:
+                    self.status_var.set("Concluído")
+                    self.completed_translation_entries = self.total_translation_entries
+                    self.update_translation_progress()
                 self.completed_files = self.total_files
                 self.update_overall_progress()
                 self.file_progress["value"] = 100
                 self.attempt_status_var.set("Tentativa: -")
-                self.set_last_action("Execução concluída.")
+                if failed_count:
+                    self.set_last_action(f"Execução concluída com {failed_count} arquivo(s) não traduzido(s).")
+                    if failed_files:
+                        self.append_log("\nArquivos não traduzidos:")
+                        for failed in failed_files:
+                            self.append_log(f"- {failed.get('file')}: {failed.get('message')}")
+                else:
+                    self.set_last_action("Execução concluída.")
                 if payload.get("summary"):
-                    summary = payload["summary"]
                     self.append_log(
                         "\nResumo da sincronização: "
                         f"novos={summary.get('new_files', 0)} | "
                         f"atualizados={summary.get('updated_files', 0)} | "
                         f"reaproveitados={summary.get('unchanged_files', 0)} | "
-                        f"obsoletos reportados={summary.get('obsolete_files', 0)}"
+                        f"obsoletos reportados={summary.get('obsolete_files', 0)} | "
+                        f"falhas={summary.get('failed_files', 0)}"
                     )
-                self.append_log("\n=== Concluído ===")
+                self.append_log("\n=== Concluído com falhas ===" if failed_count else "\n=== Concluído ===")
             else:
                 self.status_var.set("Interrompido por erro")
                 self.set_last_action("Execução interrompida por erro.")
@@ -968,6 +1015,10 @@ class TranslatorApp:
             return "Lote dividido"
         if phase == "item_skipped_after_retries":
             return "Linha ignorada"
+        if phase in {"file_retry", "ollama_retry_wait", "ollama_reconnect_attempt"}:
+            return "Recuperação"
+        if phase in {"file_skipped_after_recovery", "sync_file_skipped_after_recovery"}:
+            return "Arquivo ignorado"
         if phase in {"selective_retry", "sync_selective_retry"}:
             return "Revisão automática"
         if phase == "suspects_found":
@@ -986,6 +1037,8 @@ class TranslatorApp:
             return event.get("context_label")
         if event.get("attempt"):
             return f"Tentativa {event.get('attempt')}/{event.get('retries')}"
+        if phase in {"file_skipped_after_recovery", "sync_file_skipped_after_recovery"}:
+            return "Falha após recuperação"
         if phase in {"suspects_found", "suspects_remaining", "suspects_resolved"}:
             return f"{event.get('suspects_count', 0)} suspeitos"
         return ""
@@ -995,13 +1048,26 @@ class TranslatorApp:
         if phase == "ollama_attempt":
             attempt = int(event.get("attempt") or 0)
             retries = int(event.get("retries") or 0)
+            transient = is_transient_ollama_failure(event.get("message", ""))
             if attempt < retries:
+                if transient:
+                    return "Será feita nova tentativa após aguardar o Ollama."
                 return "Será feita nova tentativa com feedback do erro."
+            if transient:
+                return "Se esgotar, o arquivo será reiniciado pela recuperação."
             return "O lote será dividido ou o item será isolado."
         if phase == "batch_split":
             return "Dividindo o lote para encontrar o item problemático."
         if phase == "item_skipped_after_retries":
             return "Texto original mantido; tradução continuou."
+        if phase == "file_retry":
+            return "O arquivo será reiniciado após erro transitório."
+        if phase == "ollama_retry_wait":
+            return "Aguardando antes de reenviar o lote ao Ollama."
+        if phase == "ollama_reconnect_attempt":
+            return "Reenviando o mesmo lote após erro de conexão/Ollama."
+        if phase in {"file_skipped_after_recovery", "sync_file_skipped_after_recovery"}:
+            return "Arquivo não foi salvo; execução continuou nos próximos arquivos."
         if phase in {"selective_retry", "sync_selective_retry"}:
             return "Traduções válidas mantidas; revisar relatório de suspeitos."
         if phase == "suspects_found":
@@ -1031,7 +1097,16 @@ class TranslatorApp:
         chunks_total = int(event.get("chunks_total") or 0)
         chunk_number = int(event.get("chunk_number") or 0)
 
-        if phase == "chunks_created":
+        if phase == "file_started":
+            if self.status_var.get() == "Recuperando arquivo":
+                self.status_var.set("Em andamento")
+            self.current_file_progress_start = self.completed_translation_entries
+            self.file_progress["value"] = 0
+            self.chunk_status_var.set("0 de 0 lotes")
+            self.attempt_status_var.set("Tentativa: -")
+            if input_file:
+                self.set_last_action(f"Iniciando arquivo: {Path(input_file).name}.")
+        elif phase == "chunks_created":
             self.chunk_status_var.set(f"0 de {chunks_total} lotes")
             self.file_progress["value"] = 0
             self.set_last_action(f"Arquivo analisado. {chunks_total} lotes planejados.")
@@ -1050,6 +1125,33 @@ class TranslatorApp:
                 self.retry_count += 1
                 self.update_problem_summary()
             self.set_last_action(f"{context}: tentativa {attempt}/{retries} em andamento.")
+        elif phase == "ollama_retry_wait":
+            wait_seconds = int(event.get("wait_seconds") or 0)
+            context = event.get("context_label") or "lote"
+            self.set_last_action(f"{context}: aguardando {wait_seconds}s antes de reenviar ao Ollama.")
+        elif phase == "ollama_reconnect_attempt":
+            context = event.get("context_label") or "lote"
+            attempt = int(event.get("attempt") or 0)
+            retries = int(event.get("retries") or 0)
+            self.set_last_action(f"{context}: reenviando após erro de conexão/Ollama ({attempt}/{retries}).")
+        elif phase == "file_retry_wait":
+            wait_seconds = int(event.get("wait_seconds") or 0)
+            attempt = int(event.get("attempt") or 0)
+            retries = int(event.get("retries") or 0)
+            self.status_var.set("Recuperando arquivo")
+            self.attempt_status_var.set(f"Recuperação: {attempt + 1}/{retries}")
+            self.file_progress["value"] = 0
+            self.completed_translation_entries = self.current_file_progress_start
+            self.update_translation_progress()
+            self.set_last_action(f"Erro transitório. Reiniciando o arquivo em {wait_seconds}s.")
+        elif phase == "file_failed":
+            self.attempt_status_var.set("Tentativa: -")
+            self.file_progress["value"] = 100
+            self.completed_translation_entries = self.current_file_progress_start
+            self.update_translation_progress()
+            if event.get("file_index"):
+                self.completed_files = int(event.get("file_index") or self.completed_files)
+            self.set_last_action("Arquivo ignorado após falha transitória repetida. Continuando.")
         elif phase == "suspects_found":
             count = int(event.get("suspects_count") or 0)
             self.suspect_count += count
@@ -1120,6 +1222,8 @@ class TranslatorApp:
         phase = event.get("phase", "")
         if phase == "batch_split":
             self.batch_split_count += 1
+        elif phase == "file_retry":
+            self.retry_count += 1
         elif phase == "item_skipped_after_retries":
             self.skipped_line_count += max(self.count_line_numbers(event.get("line_numbers")), 1)
         self.update_problem_summary()
@@ -1243,6 +1347,9 @@ class TranslatorApp:
             "ollama_attempt": "Tentativa do modelo",
             "batch_split": "Lote dividido",
             "item_skipped_after_retries": "Linha ignorada após retries",
+            "file_retry": "Recuperação do arquivo",
+            "file_skipped_after_recovery": "Arquivo ignorado",
+            "sync_file_skipped_after_recovery": "Arquivo ignorado",
             "selective_retry": "Revisão automática",
             "sync_selective_retry": "Revisão automática",
             "processo": "Processo",

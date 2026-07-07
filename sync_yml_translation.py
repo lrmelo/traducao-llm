@@ -1,9 +1,11 @@
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 
 from translate_yml_ollama_v3 import (
+    RECOVERABLE_FILE_ATTEMPTS,
     UNTRANSLATED_RETRY_INSTRUCTION,
     attach_translation_line_counts,
     compact_log_text,
@@ -14,10 +16,12 @@ from translate_yml_ollama_v3 import (
     find_untranslated_suspects,
     find_value_span,
     has_utf8_bom,
+    is_transient_ollama_failure,
     log_message,
     make_chunks,
     pt_count,
     read_text_preserve_bom,
+    recoverable_file_retry_delay,
     save_untranslated_suspect_report,
     sanitize_for_yaml_value,
     transform_header,
@@ -456,6 +460,7 @@ def sync_translation_tree(
         "reused_entries": 0,
         "entries_without_history": 0,
         "obsolete_files": 0,
+        "failed_files": 0,
     }
 
     emit_progress(
@@ -568,21 +573,92 @@ def sync_translation_tree(
                 f"manter {pt_count(entries_without_history, 'entrada sem histórico', 'entradas sem histórico')}.",
                 log_callback,
             )
-            translated_new = translate_entries_for_sync(
-                entries=entries_to_translate,
-                model=model,
-                max_chars=max_chars,
-                temperature=temperature,
-                num_ctx=num_ctx,
-                retries=retries,
-                debug_dir=debug_dir,
-                strict_placeholders=strict_placeholders,
-                glossary_text=glossary_text,
-                input_file=source_file,
-                log_callback=log_callback,
-                error_callback=error_callback,
-                progress_callback=progress_callback,
-            )
+            translated_new = None
+            for recovery_attempt in range(1, RECOVERABLE_FILE_ATTEMPTS + 1):
+                try:
+                    translated_new = translate_entries_for_sync(
+                        entries=entries_to_translate,
+                        model=model,
+                        max_chars=max_chars,
+                        temperature=temperature,
+                        num_ctx=num_ctx,
+                        retries=retries,
+                        debug_dir=debug_dir,
+                        strict_placeholders=strict_placeholders,
+                        glossary_text=glossary_text,
+                        input_file=source_file,
+                        log_callback=log_callback,
+                        error_callback=error_callback,
+                        progress_callback=progress_callback,
+                    )
+                    break
+                except Exception as e:
+                    if not is_transient_ollama_failure(e):
+                        raise
+                    if recovery_attempt >= RECOVERABLE_FILE_ATTEMPTS:
+                        summary["failed_files"] += 1
+                        log_message(
+                            f"  Arquivo ignorado após tentativas de recuperação. "
+                            f"Motivo: {compact_log_text(e)}",
+                            log_callback,
+                        )
+                        emit_error(
+                            error_callback,
+                            phase="sync_file_skipped_after_recovery",
+                            message=str(e),
+                            input_file=str(source_file),
+                        )
+                        emit_progress(
+                            progress_callback,
+                            phase="file_failed",
+                            file_index=file_index,
+                            total_files=len(source_files),
+                            input_file=str(source_file),
+                        )
+                        if result_callback:
+                            result_callback(
+                                {
+                                    "status": "falhou",
+                                    "source": str(source_file),
+                                    "output": str(expected_output_file),
+                                    "translated": str(base_file) if base_file else "",
+                                    "new_or_changed_entries": len(entries_to_translate),
+                                    "reused_entries": reused_entries,
+                                    "without_history": entries_without_history,
+                                }
+                            )
+                        break
+
+                    wait_seconds = recoverable_file_retry_delay(recovery_attempt)
+                    log_message(
+                        f"  Recuperação do arquivo: erro transitório do Ollama/conexão. "
+                        f"Tentando novamente em {wait_seconds}s "
+                        f"({recovery_attempt + 1}/{RECOVERABLE_FILE_ATTEMPTS}). "
+                        f"Motivo: {compact_log_text(e)}",
+                        log_callback,
+                    )
+                    emit_error(
+                        error_callback,
+                        phase="file_retry",
+                        message=str(e),
+                        input_file=str(source_file),
+                        attempt=recovery_attempt,
+                        retries=RECOVERABLE_FILE_ATTEMPTS,
+                    )
+                    emit_progress(
+                        progress_callback,
+                        phase="file_retry_wait",
+                        input_file=str(source_file),
+                        file_index=file_index,
+                        total_files=len(source_files),
+                        attempt=recovery_attempt,
+                        retries=RECOVERABLE_FILE_ATTEMPTS,
+                        wait_seconds=wait_seconds,
+                    )
+                    time.sleep(wait_seconds)
+
+            if translated_new is None:
+                continue
             keyed_output.update(translated_new)
         else:
             log_message(
