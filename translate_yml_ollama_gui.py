@@ -31,6 +31,8 @@ class TranslatorApp:
         self.event_queue = queue.Queue()
         self.worker = None
         self.running = False
+        self.error_events = {}
+        self.problem_events = {}
         self.total_files = 0
         self.completed_files = 0
         self.current_debug_dir = self.base_dir / ".ollama_debug"
@@ -56,8 +58,15 @@ class TranslatorApp:
         self.count_status_var = tk.StringVar(value="0 de 0 arquivos")
         self.chunk_status_var = tk.StringVar(value="0 de 0 lotes")
         self.translation_progress_var = tk.StringVar(value="0% - 0 de 0 linhas")
+        self.attempt_status_var = tk.StringVar(value="Tentativa: -")
+        self.last_action_var = tk.StringVar(value="Última ação: aguardando")
+        self.problem_summary_var = tk.StringVar(value="Retries: 0 | Divisões: 0 | Ignoradas: 0 | Suspeitos: 0")
         self.total_translation_entries = 0
         self.completed_translation_entries = 0
+        self.retry_count = 0
+        self.batch_split_count = 0
+        self.skipped_line_count = 0
+        self.suspect_count = 0
 
         self.configure_style()
         self.build_ui()
@@ -155,6 +164,7 @@ class TranslatorApp:
         notebook.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 18))
         self.build_translate_tab(notebook)
         self.build_sync_tab(notebook)
+        self.build_problem_tab(notebook)
         self.build_log_tab(notebook)
         self.build_error_tab(notebook)
 
@@ -274,6 +284,44 @@ class TranslatorApp:
         sync_scroll.grid(row=2, column=1, sticky="ns")
         notebook.add(sync_frame, text="Sincronizar")
 
+    def build_problem_tab(self, notebook):
+        problem_frame = ttk.Frame(notebook, padding=10)
+        problem_frame.rowconfigure(1, weight=1)
+        problem_frame.columnconfigure(0, weight=1)
+        ttk.Label(
+            problem_frame,
+            text="Acompanhe retries, divisões de lote, linhas ignoradas e suspeitos sem ler o log completo.",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        columns = ("time", "type", "file", "ref", "action", "debug")
+        self.problem_tree = ttk.Treeview(problem_frame, columns=columns, show="headings", selectmode="browse")
+        self.problem_tree.heading("time", text="Hora")
+        self.problem_tree.heading("type", text="Tipo")
+        self.problem_tree.heading("file", text="Arquivo")
+        self.problem_tree.heading("ref", text="Referência")
+        self.problem_tree.heading("action", text="Ação")
+        self.problem_tree.heading("debug", text="Debug")
+        self.problem_tree.column("time", width=145, stretch=False)
+        self.problem_tree.column("type", width=150, stretch=False)
+        self.problem_tree.column("file", width=240, stretch=True)
+        self.problem_tree.column("ref", width=170, stretch=False)
+        self.problem_tree.column("action", width=360, stretch=True)
+        self.problem_tree.column("debug", width=240, stretch=True)
+        self.problem_tree.grid(row=1, column=0, sticky="nsew")
+        self.problem_tree.bind("<<TreeviewSelect>>", self.show_selected_problem)
+
+        problem_scroll = ttk.Scrollbar(problem_frame, command=self.problem_tree.yview)
+        self.problem_tree.configure(yscrollcommand=problem_scroll.set)
+        problem_scroll.grid(row=1, column=1, sticky="ns")
+
+        self.problem_detail = tk.Text(problem_frame, wrap="word", height=7, borderwidth=0, padx=10, pady=10)
+        self.problem_detail.configure(bg=self.colors["surface"], fg=self.colors["text"], insertbackground=self.colors["text"])
+        self.problem_detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.problem_detail.insert("end", "Nenhum problema registrado nesta sessão.")
+        self.problem_detail.configure(state="disabled")
+        notebook.add(problem_frame, text="Problemas")
+
     def build_log_tab(self, notebook):
         log_frame = ttk.Frame(notebook, padding=10)
         log_frame.rowconfigure(0, weight=1)
@@ -339,6 +387,20 @@ class TranslatorApp:
         ttk.Label(panel, textvariable=self.chunk_status_var, style="Surface.TLabel").grid(row=2, column=3, sticky="e", pady=(9, 0))
         self.file_progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
         self.file_progress.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(5, 0))
+
+        ttk.Label(panel, text="Tentativa", style="Section.TLabel").grid(row=4, column=0, sticky="w", pady=(9, 0))
+        ttk.Label(panel, textvariable=self.attempt_status_var, style="Surface.TLabel").grid(row=4, column=1, sticky="w", padx=(10, 0), pady=(9, 0))
+        ttk.Label(panel, textvariable=self.problem_summary_var, style="Surface.TLabel").grid(row=4, column=3, sticky="e", pady=(9, 0))
+
+        ttk.Label(panel, text="Última ação", style="Section.TLabel").grid(row=5, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(panel, textvariable=self.last_action_var, style="Surface.TLabel").grid(
+            row=5,
+            column=1,
+            columnspan=3,
+            sticky="w",
+            padx=(10, 0),
+            pady=(6, 0),
+        )
 
     def add_path_row(self, parent, row, variable, command, label):
         entry = ttk.Entry(parent, textvariable=variable)
@@ -573,6 +635,16 @@ class TranslatorApp:
         self.log_text.configure(state="disabled")
         for item in self.error_tree.get_children():
             self.error_tree.delete(item)
+        self.error_events.clear()
+        if hasattr(self, "problem_tree"):
+            for item in self.problem_tree.get_children():
+                self.problem_tree.delete(item)
+        self.problem_events.clear()
+        if hasattr(self, "problem_detail"):
+            self.problem_detail.configure(state="normal")
+            self.problem_detail.delete("1.0", "end")
+            self.problem_detail.insert("end", "Nenhum problema registrado nesta sessão.")
+            self.problem_detail.configure(state="disabled")
         self.error_detail.configure(state="normal")
         self.error_detail.delete("1.0", "end")
         self.error_detail.insert("end", "Nenhum erro registrado nesta sessão.")
@@ -583,9 +655,16 @@ class TranslatorApp:
         self.total_files = 0
         self.completed_translation_entries = 0
         self.total_translation_entries = 0
+        self.retry_count = 0
+        self.batch_split_count = 0
+        self.skipped_line_count = 0
+        self.suspect_count = 0
         self.count_status_var.set("0 de 0 arquivos")
         self.chunk_status_var.set("0 de 0 lotes")
         self.translation_progress_var.set("0% - 0 de 0 linhas")
+        self.attempt_status_var.set("Tentativa: -")
+        self.last_action_var.set("Última ação: aguardando")
+        self.update_problem_summary()
         self.file_status_var.set("Nenhum arquivo em andamento")
         if hasattr(self, "sync_tree"):
             for item in self.sync_tree.get_children():
@@ -609,7 +688,7 @@ class TranslatorApp:
             self.current_debug_dir = config["debug_dir"]
             self.error_log_path = self.current_debug_dir / "erros_gui.log"
             self.current_debug_dir.mkdir(parents=True, exist_ok=True)
-            self.append_error_log("=== Sessão iniciada em " + self.timestamp() + " ===")
+            self.append_error_log("=== Tradução iniciada em " + self.timestamp() + " ===")
 
             input_path = config["input_path"]
             if input_path.is_file():
@@ -633,11 +712,14 @@ class TranslatorApp:
                     },
                 )
             )
+            self.queue_log("=== Tradução iniciada ===")
             self.queue_log(f"Modelo: {config['model']}")
+            self.queue_log(f"Idioma técnico de saída: {config['target_language']}")
             self.queue_log(f"Entrada: {input_path}")
             self.queue_log(f"Saída: {config['output_root']}")
+            self.queue_log(f"Debug: {config['debug_dir']}")
             self.queue_log(f"Arquivos encontrados: {len(files)}")
-            self.queue_log(f"Entradas traduzíveis encontradas: {total_translation_entries}")
+            self.queue_log(f"Entradas traduzíveis: {total_translation_entries}")
             if config["glossary_text"]:
                 self.queue_log(f"Glossário: {config['glossary_path']}")
             self.queue_log(
@@ -676,6 +758,8 @@ class TranslatorApp:
                     progress_callback=progress_callback,
                     log_callback=log_callback,
                     error_callback=error_callback,
+                    file_number=index,
+                    total_files=len(files),
                 )
                 self.event_queue.put(("file_done", {"index": index, "total_files": len(files), "file": str(file)}))
 
@@ -692,11 +776,13 @@ class TranslatorApp:
             self.current_debug_dir.mkdir(parents=True, exist_ok=True)
             self.append_error_log("=== Sincronização iniciada em " + self.timestamp() + " ===")
 
-            self.queue_log("Modo: sincronização incremental")
+            self.queue_log("=== Sincronização iniciada ===")
             self.queue_log(f"Modelo: {config['model']}")
+            self.queue_log(f"Idioma técnico de saída: {config['target_language']}")
             self.queue_log(f"Original atualizado: {config['original_root']}")
             self.queue_log(f"Tradução existente: {config['translated_root']}")
             self.queue_log(f"Saída sincronizada: {config['output_root']}")
+            self.queue_log(f"Debug: {config['debug_dir']}")
             if config["glossary_text"]:
                 self.queue_log(f"Glossário: {config['glossary_path']}")
             self.queue_log(
@@ -776,11 +862,14 @@ class TranslatorApp:
             self.set_translation_total(int(payload.get("translation_entries_total") or 0))
             self.count_status_var.set(f"0 de {self.total_files} arquivos")
             self.status_var.set("Tradução em andamento")
+            self.set_last_action("Execução iniciada. Preparando arquivos.")
         elif kind == "file_index":
             file_name = Path(payload["file"]).name
             self.file_status_var.set(file_name)
             self.file_progress["value"] = 0
             self.chunk_status_var.set("0 de 0 lotes")
+            self.attempt_status_var.set("Tentativa: -")
+            self.set_last_action(f"Iniciando arquivo {payload.get('index')}/{payload.get('total_files')}: {file_name}.")
         elif kind == "progress":
             self.apply_progress(payload)
         elif kind == "file_done":
@@ -802,19 +891,23 @@ class TranslatorApp:
                 self.completed_files = self.total_files
                 self.update_overall_progress()
                 self.file_progress["value"] = 100
+                self.attempt_status_var.set("Tentativa: -")
+                self.set_last_action("Execução concluída.")
                 if payload.get("summary"):
                     summary = payload["summary"]
                     self.append_log(
-                        "\nResumo: "
-                        f"{summary.get('new_files', 0)} novos, "
-                        f"{summary.get('updated_files', 0)} atualizados, "
-                        f"{summary.get('unchanged_files', 0)} reaproveitados, "
-                        f"{summary.get('obsolete_files', 0)} obsoletos reportados."
+                        "\nResumo da sincronização: "
+                        f"novos={summary.get('new_files', 0)} | "
+                        f"atualizados={summary.get('updated_files', 0)} | "
+                        f"reaproveitados={summary.get('unchanged_files', 0)} | "
+                        f"obsoletos reportados={summary.get('obsolete_files', 0)}"
                     )
-                self.append_log("\nConcluído.")
+                self.append_log("\n=== Concluído ===")
             else:
                 self.status_var.set("Interrompido por erro")
-                self.append_log("\nERRO: " + payload.get("message", "Falha desconhecida"))
+                self.set_last_action("Execução interrompida por erro.")
+                self.append_log("\n=== Interrompido por erro ===")
+                self.append_log("Motivo: " + payload.get("message", "Falha desconhecida"))
 
     def set_translation_total(self, total):
         self.total_translation_entries = max(int(total), 0)
@@ -844,6 +937,81 @@ class TranslatorApp:
         self.overall_progress["value"] = percentage
         self.translation_progress_var.set(f"{percentage:.1f}% - {completed} de {total} linhas")
 
+    def compact_ui_text(self, text, limit=140):
+        text = " ".join(str(text).split())
+        if len(text) <= limit:
+            return text
+        return text[:limit].rstrip() + "..."
+
+    def set_last_action(self, text):
+        self.last_action_var.set("Última ação: " + self.compact_ui_text(text, 150))
+
+    def update_problem_summary(self):
+        self.problem_summary_var.set(
+            f"Retries: {self.retry_count} | "
+            f"Divisões: {self.batch_split_count} | "
+            f"Ignoradas: {self.skipped_line_count} | "
+            f"Suspeitos: {self.suspect_count}"
+        )
+
+    def count_line_numbers(self, line_numbers):
+        if not line_numbers:
+            return 0
+        return len([part for part in str(line_numbers).split(",") if part.strip()])
+
+    def problem_type_for_event(self, event):
+        phase = event.get("phase", "")
+        if phase == "ollama_attempt":
+            attempt = int(event.get("attempt") or 0)
+            return "Retry" if attempt > 1 else "Tentativa falhou"
+        if phase == "batch_split":
+            return "Lote dividido"
+        if phase == "item_skipped_after_retries":
+            return "Linha ignorada"
+        if phase in {"selective_retry", "sync_selective_retry"}:
+            return "Revisão automática"
+        if phase == "suspects_found":
+            return "Suspeitos"
+        if phase == "suspects_remaining":
+            return "Suspeitos restantes"
+        if phase == "suspects_resolved":
+            return "Suspeitos resolvidos"
+        return self.human_error_phase(phase)
+
+    def problem_reference_for_event(self, event):
+        phase = event.get("phase", "")
+        if event.get("line_numbers"):
+            return "Linha(s) " + str(event.get("line_numbers"))
+        if event.get("context_label"):
+            return event.get("context_label")
+        if event.get("attempt"):
+            return f"Tentativa {event.get('attempt')}/{event.get('retries')}"
+        if phase in {"suspects_found", "suspects_remaining", "suspects_resolved"}:
+            return f"{event.get('suspects_count', 0)} suspeitos"
+        return ""
+
+    def problem_action_for_event(self, event):
+        phase = event.get("phase", "")
+        if phase == "ollama_attempt":
+            attempt = int(event.get("attempt") or 0)
+            retries = int(event.get("retries") or 0)
+            if attempt < retries:
+                return "Será feita nova tentativa com feedback do erro."
+            return "O lote será dividido ou o item será isolado."
+        if phase == "batch_split":
+            return "Dividindo o lote para encontrar o item problemático."
+        if phase == "item_skipped_after_retries":
+            return "Texto original mantido; tradução continuou."
+        if phase in {"selective_retry", "sync_selective_retry"}:
+            return "Traduções válidas mantidas; revisar relatório de suspeitos."
+        if phase == "suspects_found":
+            return "Reenviando suspeitos para revisão automática."
+        if phase == "suspects_remaining":
+            return "Revisar relatório de suspeitos após a execução."
+        if phase == "suspects_resolved":
+            return "Nenhuma ação necessária."
+        return "Ver detalhes."
+
     def apply_progress(self, event):
         phase = event.get("phase")
         input_file = event.get("input_file", "")
@@ -857,6 +1025,7 @@ class TranslatorApp:
             self.status_var.set("Sincronização em andamento")
             self.count_status_var.set(f"0 de {self.total_files} arquivos")
             self.file_progress["value"] = 0
+            self.set_last_action("Sincronização iniciada. Comparando original e tradução existente.")
             return
 
         chunks_total = int(event.get("chunks_total") or 0)
@@ -865,10 +1034,35 @@ class TranslatorApp:
         if phase == "chunks_created":
             self.chunk_status_var.set(f"0 de {chunks_total} lotes")
             self.file_progress["value"] = 0
+            self.set_last_action(f"Arquivo analisado. {chunks_total} lotes planejados.")
         elif phase == "chunk_started":
             self.chunk_status_var.set(f"{max(chunk_number - 1, 0)} de {chunks_total} lotes")
             if chunks_total:
                 self.file_progress["value"] = max(((chunk_number - 1) / chunks_total) * 100, 0)
+            self.attempt_status_var.set("Tentativa: aguardando resposta do modelo")
+            self.set_last_action(f"Enviando lote {chunk_number}/{chunks_total} ao modelo.")
+        elif phase == "attempt_started":
+            attempt = int(event.get("attempt") or 0)
+            retries = int(event.get("retries") or 0)
+            context = event.get("context_label") or "lote"
+            self.attempt_status_var.set(f"Tentativa: {attempt}/{retries}")
+            if event.get("is_retry"):
+                self.retry_count += 1
+                self.update_problem_summary()
+            self.set_last_action(f"{context}: tentativa {attempt}/{retries} em andamento.")
+        elif phase == "suspects_found":
+            count = int(event.get("suspects_count") or 0)
+            self.suspect_count += count
+            self.update_problem_summary()
+            self.set_last_action(f"{count} textos suspeitos encontrados. Revisão automática iniciada.")
+            self.add_problem_event(event)
+        elif phase == "suspects_remaining":
+            count = int(event.get("suspects_count") or 0)
+            self.set_last_action(f"{count} suspeitos permaneceram após revisão automática.")
+            self.add_problem_event(event)
+        elif phase == "suspects_resolved":
+            self.set_last_action("Revisão automática resolveu todos os suspeitos.")
+            self.add_problem_event(event)
         elif phase == "chunk_completed":
             self.chunk_status_var.set(f"{chunk_number} de {chunks_total} lotes")
             if chunks_total:
@@ -876,10 +1070,13 @@ class TranslatorApp:
             self.add_completed_translation_entries(
                 int(event.get("translated_entries_in_chunk") or event.get("items_in_chunk") or 0)
             )
+            self.set_last_action(f"Lote {chunk_number}/{chunks_total} concluído.")
         elif phase == "file_saved":
             self.file_progress["value"] = 100
             if event.get("file_index"):
                 self.completed_files = int(event.get("file_index") or self.completed_files)
+            self.attempt_status_var.set("Tentativa: -")
+            self.set_last_action("Arquivo salvo.")
 
         self.update_overall_progress(current_file_index=int(event.get("file_index") or 0))
 
@@ -906,14 +1103,49 @@ class TranslatorApp:
 
         values = (
             event.get("time", self.timestamp()),
-            event.get("phase", ""),
+            self.human_error_phase(event.get("phase", "")),
             event.get("message", ""),
             event.get("debug_path", ""),
         )
         item_id = self.error_tree.insert("", "end", values=values)
+        self.error_events[item_id] = dict(event)
         self.error_tree.selection_set(item_id)
         self.error_tree.focus(item_id)
         self.show_error_detail(event)
+        self.update_problem_counters_from_error(event)
+        self.add_problem_event(event)
+        self.set_last_action(self.problem_action_for_event(event))
+
+    def update_problem_counters_from_error(self, event):
+        phase = event.get("phase", "")
+        if phase == "batch_split":
+            self.batch_split_count += 1
+        elif phase == "item_skipped_after_retries":
+            self.skipped_line_count += max(self.count_line_numbers(event.get("line_numbers")), 1)
+        self.update_problem_summary()
+
+    def add_problem_event(self, event):
+        if not hasattr(self, "problem_tree"):
+            return
+        event = dict(event)
+        event.setdefault("time", self.timestamp())
+        item_id = self.problem_tree.insert(
+            "",
+            "end",
+            values=(
+                event.get("time", self.timestamp()),
+                self.problem_type_for_event(event),
+                Path(event.get("input_file", "")).name if event.get("input_file") else "",
+                self.compact_ui_text(self.problem_reference_for_event(event), 70),
+                self.compact_ui_text(self.problem_action_for_event(event), 120),
+                event.get("debug_path", ""),
+            ),
+        )
+        self.problem_events[item_id] = event
+        self.problem_tree.selection_set(item_id)
+        self.problem_tree.focus(item_id)
+        self.problem_tree.see(item_id)
+        self.show_problem_detail(event)
 
     def add_sync_result(self, event):
         if not hasattr(self, "sync_tree"):
@@ -928,17 +1160,51 @@ class TranslatorApp:
         )
         self.sync_tree.insert("", "end", values=values)
 
+    def show_selected_problem(self, _event):
+        selected = self.problem_tree.selection()
+        if not selected:
+            return
+        detail = self.problem_events.get(selected[0])
+        if detail is not None:
+            self.show_problem_detail(detail)
+
+    def show_problem_detail(self, event):
+        if not hasattr(self, "problem_detail"):
+            return
+        self.problem_detail.configure(state="normal")
+        self.problem_detail.delete("1.0", "end")
+        self.problem_detail.insert("end", self.format_problem_detail(event))
+        self.problem_detail.configure(state="disabled")
+
+    def format_problem_detail(self, event):
+        lines = [
+            f"[{event.get('time', self.timestamp())}] {self.problem_type_for_event(event)}",
+            f"Ação: {self.problem_action_for_event(event)}",
+        ]
+        reference = self.problem_reference_for_event(event)
+        if reference:
+            lines.append(f"Referência: {reference}")
+        if event.get("input_file"):
+            lines.append(f"Arquivo: {event.get('input_file')}")
+        if event.get("message"):
+            lines.append(f"Motivo: {event.get('message')}")
+        if event.get("debug_path"):
+            lines.append(f"Debug: {event.get('debug_path')}")
+        return "\n".join(lines)
+
     def show_selected_error(self, _event):
         selected = self.error_tree.selection()
         if not selected:
             return
-        values = self.error_tree.item(selected[0], "values")
-        detail = {
-            "time": values[0],
-            "phase": values[1],
-            "message": values[2],
-            "debug_path": values[3],
-        }
+        detail = self.error_events.get(selected[0])
+        if detail is None:
+            values = self.error_tree.item(selected[0], "values")
+            detail = {
+                "time": values[0],
+                "phase": values[1],
+                "message": values[2],
+                "debug_path": values[3],
+            }
         self.show_error_detail(detail)
 
     def show_error_detail(self, event):
@@ -948,20 +1214,41 @@ class TranslatorApp:
         self.error_detail.configure(state="disabled")
 
     def format_error_for_file(self, event):
+        phase = event.get("phase", "")
         lines = [
-            f"[{event.get('time', self.timestamp())}] {event.get('phase', '')}",
-            f"Mensagem: {event.get('message', '')}",
+            f"[{event.get('time', self.timestamp())}] {self.human_error_phase(phase)}",
+            f"Motivo: {event.get('message', '')}",
         ]
         if event.get("input_file"):
             lines.append(f"Arquivo: {event.get('input_file')}")
+        if event.get("line_numbers"):
+            lines.append(f"Linhas afetadas: {event.get('line_numbers')}")
         if event.get("debug_path"):
             lines.append(f"Debug: {event.get('debug_path')}")
         if event.get("attempt"):
             lines.append(f"Tentativa: {event.get('attempt')}/{event.get('retries')}")
+        if phase == "item_skipped_after_retries":
+            lines.append("Ação: a linha foi mantida no original e a tradução continuou.")
+        elif phase == "batch_split":
+            lines.append("Ação: o lote foi dividido automaticamente para isolar o item problemático.")
+        elif phase in {"selective_retry", "sync_selective_retry"}:
+            lines.append("Ação: as traduções válidas foram mantidas e os suspeitos restantes foram reportados.")
         if event.get("traceback"):
             lines.append("")
             lines.append(event.get("traceback"))
         return "\n".join(lines)
+
+    def human_error_phase(self, phase):
+        labels = {
+            "ollama_attempt": "Tentativa do modelo",
+            "batch_split": "Lote dividido",
+            "item_skipped_after_retries": "Linha ignorada após retries",
+            "selective_retry": "Revisão automática",
+            "sync_selective_retry": "Revisão automática",
+            "processo": "Processo",
+            "sincronizacao": "Sincronização",
+        }
+        return labels.get(phase, phase or "Erro")
 
     def timestamp(self):
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")

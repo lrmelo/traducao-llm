@@ -92,7 +92,13 @@ def extract_entries(lines):
         text = line[start_q + 1:end_q]
         if text.strip() == "":
             continue
-        entries.append({"line_index": index, "text": text})
+        entries.append(
+            {
+                "line_index": index,
+                "source_line": line.rstrip("\r\n"),
+                "text": text,
+            }
+        )
     return entries
 
 
@@ -113,10 +119,16 @@ def deduplicate_entries(entries):
     return unique_entries, entry_to_unique_index
 
 
-def attach_translation_line_counts(unique_entries, entry_to_unique_index):
+def attach_translation_line_counts(unique_entries, entry_to_unique_index, entries=None):
     counts = Counter(entry_to_unique_index)
+    line_indexes = {unique_index: [] for unique_index in range(len(unique_entries))}
+    if entries is not None:
+        for entry_index, unique_index in enumerate(entry_to_unique_index):
+            line_indexes.setdefault(unique_index, []).append(entries[entry_index]["line_index"])
+
     for unique_index, entry in enumerate(unique_entries):
         entry["_translation_line_count"] = counts[unique_index]
+        entry["_translation_line_indexes"] = line_indexes.get(unique_index) or [entry["line_index"]]
 
 
 def read_optional_text_file(path):
@@ -239,6 +251,8 @@ def find_untranslated_suspects(unique_entries, translations_by_index):
         translated_item = translations_by_index.get(unique_index)
         if not translated_item:
             continue
+        if translated_item.get("skipped_due_error"):
+            continue
         if looks_like_untranslated_english(entry["text"], translated_item["text"]):
             suspects.append(
                 {
@@ -267,15 +281,64 @@ def save_untranslated_suspect_report(debug_dir: Path, input_file: Path, suspects
         lines.extend(
             [
                 f"Linha: {suspect['line_index'] + 1}",
-                f"Indice unico: {suspect['unique_index']}",
+                f"Índice único: {suspect['unique_index']}",
                 f"Original: {suspect['original']}",
-                f"Traducao atual: {suspect['translated']}",
+                f"Tradução atual: {suspect['translated']}",
                 "",
             ]
         )
 
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
+
+
+def save_problematic_line_report(debug_dir: Path, input_file, item, error):
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    path = debug_dir / "linhas_problematicas_ignoradas.txt"
+    line_indexes = [
+        line_index for line_index in item.get("_line_indexes", [])
+        if line_index is not None
+    ]
+    line_numbers = ", ".join(str(line_index + 1) for line_index in line_indexes)
+    if not line_numbers and item.get("_line_index") is not None:
+        line_numbers = str(int(item["_line_index"]) + 1)
+
+    block = [
+        "=" * 80,
+        f"Data: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Arquivo: {input_file or ''}",
+        f"Linhas afetadas: {line_numbers or 'desconhecida'}",
+        f"ID interno: {item.get('id', '')}",
+        f"Erro final: {error}",
+        "Linha original:",
+        item.get("_source_line") or item.get("_original_text", ""),
+        "",
+        "Texto extraído:",
+        item.get("_original_text", ""),
+        "",
+    ]
+
+    with path.open("a", encoding="utf-8") as f:
+        f.write("\n".join(block))
+
+    return path
+
+
+def is_systemic_ollama_failure(error):
+    message = str(error).lower()
+    patterns = [
+        "urlopen error",
+        "connection refused",
+        "timed out",
+        "timeout",
+        "http error",
+        "model not found",
+        "not found",
+        "no such host",
+        "actively refused",
+        "winerror 10061",
+    ]
+    return any(pattern in message for pattern in patterns)
 
 
 def make_chunks(entries, max_chars):
@@ -293,6 +356,9 @@ def make_chunks(entries, max_chars):
             "_original_text": entry["text"],
             "_tokens": tokens,
             "_translation_line_count": int(entry.get("_translation_line_count", 1)),
+            "_line_index": entry.get("line_index"),
+            "_line_indexes": entry.get("_translation_line_indexes", [entry.get("line_index")]),
+            "_source_line": entry.get("source_line", ""),
         }
         item_chars = len(masked_text)
 
@@ -381,6 +447,17 @@ def emit_error(error_callback=None, **event):
         error_callback(event)
 
 
+def compact_log_text(value, limit=260):
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "..."
+
+
+def pt_count(count, singular, plural):
+    return f"{count} {singular if count == 1 else plural}"
+
+
 def build_retry_feedback(previous_error):
     reason = str(previous_error).strip()
     if len(reason) > 1200:
@@ -413,6 +490,9 @@ def call_ollama(
     retry_instruction="",
     log_callback=None,
     error_callback=None,
+    progress_callback=None,
+    input_file=None,
+    context_label="lote",
 ):
     system_prompt = (
         "Você é um tradutor profissional de inglês para português do Brasil. "
@@ -494,6 +574,16 @@ Entrada:
     for attempt in range(1, retries + 1):
         content = ""
         try:
+            emit_progress(
+                progress_callback,
+                phase="attempt_started",
+                input_file=str(input_file) if input_file else "",
+                context_label=context_label,
+                attempt=attempt,
+                retries=retries,
+                items_in_batch=len(batch),
+                is_retry=attempt > 1,
+            )
             attempt_user_prompt = user_prompt
             if last_error is not None:
                 retry_feedback = build_retry_feedback(last_error)
@@ -502,7 +592,7 @@ Entrada:
                     f"\n{retry_feedback}\n\nEntrada:\n",
                 )
                 log_message(
-                    f"  Retry {attempt - 1}/{retries - 1} com feedback do erro anterior...",
+                    f"    {context_label}: tentativa {attempt}/{retries} usando feedback do erro anterior.",
                     log_callback,
                 )
 
@@ -571,9 +661,15 @@ Entrada:
             if content:
                 debug_path = save_debug_response(debug_dir, content)
             if debug_path:
-                message = f"  Tentativa {attempt}/{retries} falhou: {e}. Resposta salva em: {debug_path}"
+                message = (
+                    f"    {context_label}: tentativa {attempt}/{retries} falhou. "
+                    f"Motivo: {compact_log_text(e)} | Resposta inválida salva em: {debug_path}"
+                )
             else:
-                message = f"  Tentativa {attempt}/{retries} falhou: {e}"
+                message = (
+                    f"    {context_label}: tentativa {attempt}/{retries} falhou. "
+                    f"Motivo: {compact_log_text(e)}"
+                )
             log_message(message, log_callback)
             emit_error(
                 error_callback,
@@ -581,11 +677,13 @@ Entrada:
                 attempt=attempt,
                 retries=retries,
                 message=str(e),
+                input_file=str(input_file) if input_file else "",
+                context_label=context_label,
                 debug_path=str(debug_path) if debug_path else "",
             )
             time.sleep(2)
 
-    raise RuntimeError(f"Falha após {retries} tentativas: {last_error}")
+    raise RuntimeError(f"{context_label} falhou após {pt_count(retries, 'tentativa', 'tentativas')}. Último erro: {last_error}")
 
 
 def translate_chunk_with_fallback(
@@ -600,7 +698,11 @@ def translate_chunk_with_fallback(
     retry_instruction="",
     log_callback=None,
     error_callback=None,
+    progress_callback=None,
     fallback_level=0,
+    input_file=None,
+    skip_failed_items=True,
+    context_label="lote",
 ):
     try:
         return call_ollama(
@@ -615,24 +717,60 @@ def translate_chunk_with_fallback(
             retry_instruction=retry_instruction,
             log_callback=log_callback,
             error_callback=error_callback,
+            progress_callback=progress_callback,
+            input_file=input_file,
+            context_label=context_label,
         )
     except RuntimeError as e:
         if len(batch) <= 1:
-            raise
+            if not skip_failed_items or is_systemic_ollama_failure(e):
+                raise
+
+            item = batch[0]
+            report_path = save_problematic_line_report(debug_dir, input_file, item, e)
+            line_indexes = [
+                line_index for line_index in item.get("_line_indexes", [])
+                if line_index is not None
+            ]
+            line_numbers = ", ".join(str(line_index + 1) for line_index in line_indexes)
+            message = (
+                f"    {context_label}: item ignorado após todas as tentativas. "
+                f"Linhas afetadas: {line_numbers or 'desconhecida'}. "
+                f"Texto original mantido. Relatório: {report_path}"
+            )
+            log_message(message, log_callback)
+            emit_error(
+                error_callback,
+                phase="item_skipped_after_retries",
+                message=str(e),
+                input_file=str(input_file) if input_file else "",
+                context_label=context_label,
+                line_numbers=line_numbers,
+                debug_path=str(report_path),
+            )
+            return [
+                {
+                    "id": item["id"],
+                    "text": item["_original_text"],
+                    "skipped_due_error": True,
+                }
+            ]
 
         midpoint = len(batch) // 2
         left = batch[:midpoint]
         right = batch[midpoint:]
-        indent = "  " + ("  " * fallback_level)
         message = (
-            f"{indent}Lote falhou após {retries} tentativas. "
-            f"Dividindo automaticamente em {len(left)} e {len(right)} itens..."
+            f"    {context_label}: falhou após {pt_count(retries, 'tentativa', 'tentativas')}. "
+            f"Dividindo em {pt_count(len(left), 'item', 'itens')} + "
+            f"{pt_count(len(right), 'item', 'itens')} para isolar o problema."
         )
         log_message(message, log_callback)
         emit_error(
             error_callback,
             phase="batch_split",
             message=str(e),
+            input_file=str(input_file) if input_file else "",
+            context_label=context_label,
             items_in_batch=len(batch),
             left_items=len(left),
             right_items=len(right),
@@ -651,7 +789,11 @@ def translate_chunk_with_fallback(
                 retry_instruction=retry_instruction,
                 log_callback=log_callback,
                 error_callback=error_callback,
+                progress_callback=progress_callback,
                 fallback_level=fallback_level + 1,
+                input_file=input_file,
+                skip_failed_items=skip_failed_items,
+                context_label=f"{context_label} > parte 1 ({pt_count(len(left), 'item', 'itens')})",
             )
             + translate_chunk_with_fallback(
                 model=model,
@@ -665,7 +807,11 @@ def translate_chunk_with_fallback(
                 retry_instruction=retry_instruction,
                 log_callback=log_callback,
                 error_callback=error_callback,
+                progress_callback=progress_callback,
                 fallback_level=fallback_level + 1,
+                input_file=input_file,
+                skip_failed_items=skip_failed_items,
+                context_label=f"{context_label} > parte 2 ({pt_count(len(right), 'item', 'itens')})",
             )
         )
 
@@ -760,24 +906,31 @@ def translate_file(
     progress_callback=None,
     log_callback=None,
     error_callback=None,
+    file_number=None,
+    total_files=None,
 ):
-    log_message(f"\nArquivo: {input_file}", log_callback)
+    file_prefix = "[Arquivo]"
+    if file_number is not None and total_files is not None:
+        file_prefix = f"[Arquivo {file_number}/{total_files}]"
+    log_message(f"\n{file_prefix} {input_file}", log_callback)
     emit_progress(progress_callback, phase="file_started", input_file=str(input_file))
     text, bom = read_text_preserve_bom(input_file)
     lines = text.splitlines(True)
     entries = extract_entries(lines)
     unique_entries, entry_to_unique_index = deduplicate_entries(entries)
-    attach_translation_line_counts(unique_entries, entry_to_unique_index)
+    attach_translation_line_counts(unique_entries, entry_to_unique_index, entries)
+    output_file = transform_output_path(input_file, input_root, output_root, target_language)
 
-    log_message(f"  Entradas traduzíveis encontradas: {len(entries)}", log_callback)
+    log_message(f"  Saída: {output_file}", log_callback)
+    log_message(f"  Entradas traduzíveis: {pt_count(len(entries), 'linha', 'linhas')}", log_callback)
     if len(unique_entries) != len(entries):
         repeated = len(entries) - len(unique_entries)
         log_message(
-            f"  Textos únicos para traduzir: {len(unique_entries)} ({repeated} repetidos reaproveitados)",
+            f"  Otimização: {pt_count(len(unique_entries), 'texto único', 'textos únicos')}; "
+            f"{pt_count(repeated, 'linha repetida será reaproveitada', 'linhas repetidas serão reaproveitadas')}.",
             log_callback,
         )
 
-    output_file = transform_output_path(input_file, input_root, output_root, target_language)
     emit_progress(
         progress_callback,
         phase="file_analyzed",
@@ -790,7 +943,7 @@ def translate_file(
     if not entries:
         new_lines = transform_header(lines, target_language)
         write_text_preserve_bom(output_file, "".join(new_lines), bom)
-        log_message(f"  Sem entradas. Arquivo copiado para: {output_file}", log_callback)
+        log_message("  Nada para traduzir neste arquivo. Cabeçalho ajustado e arquivo salvo.", log_callback)
         emit_progress(
             progress_callback,
             phase="file_saved",
@@ -802,7 +955,7 @@ def translate_file(
         return output_file
 
     chunks = make_chunks(unique_entries, max_chars=max_chars)
-    log_message(f"  Lotes: {len(chunks)}", log_callback)
+    log_message(f"  Lotes planejados: {len(chunks)} (limite aproximado: {max_chars} caracteres por lote)", log_callback)
     emit_progress(
         progress_callback,
         phase="chunks_created",
@@ -817,7 +970,12 @@ def translate_file(
 
     for chunk_number, chunk in enumerate(chunks, start=1):
         translated_entries_in_chunk = translated_line_count_for_chunk(chunk)
-        log_message(f"  Traduzindo lote {chunk_number}/{len(chunks)} com {len(chunk)} itens...", log_callback)
+        context_label = (
+            f"lote {chunk_number}/{len(chunks)} "
+            f"({pt_count(len(chunk), 'texto único', 'textos únicos')}, "
+            f"{pt_count(translated_entries_in_chunk, 'linha', 'linhas')})"
+        )
+        log_message(f"  {context_label}: enviando ao modelo.", log_callback)
         emit_progress(
             progress_callback,
             phase="chunk_started",
@@ -841,6 +999,10 @@ def translate_file(
             glossary_text=glossary_text,
             log_callback=log_callback,
             error_callback=error_callback,
+            progress_callback=progress_callback,
+            input_file=input_file,
+            skip_failed_items=True,
+            context_label=context_label,
         )
         for item in translated_chunk:
             translations_by_index[int(item["id"])] = item
@@ -859,8 +1021,14 @@ def translate_file(
 
     untranslated_suspects = find_untranslated_suspects(unique_entries, translations_by_index)
     if untranslated_suspects:
+        emit_progress(
+            progress_callback,
+            phase="suspects_found",
+            input_file=str(input_file),
+            suspects_count=len(untranslated_suspects),
+        )
         log_message(
-            f"  Itens possivelmente não traduzidos: {len(untranslated_suspects)}. Reenviando somente esses itens...",
+            f"  Revisão automática: {len(untranslated_suspects)} textos parecem não ter sido traduzidos. Reenviando somente esses itens.",
             log_callback,
         )
         suspect_entries = []
@@ -874,7 +1042,8 @@ def translate_file(
         try:
             for suspect_chunk_number, suspect_chunk in enumerate(suspect_chunks, start=1):
                 log_message(
-                    f"  Retry seletivo {suspect_chunk_number}/{len(suspect_chunks)} com {len(suspect_chunk)} itens...",
+                    f"  Revisão automática {suspect_chunk_number}/{len(suspect_chunks)}: "
+                    f"reenviando {pt_count(len(suspect_chunk), 'texto suspeito', 'textos suspeitos')}.",
                     log_callback,
                 )
                 translated_suspect_chunk = translate_chunk_with_fallback(
@@ -889,12 +1058,19 @@ def translate_file(
                     retry_instruction=UNTRANSLATED_RETRY_INSTRUCTION,
                     log_callback=log_callback,
                     error_callback=error_callback,
+                    progress_callback=progress_callback,
+                    input_file=input_file,
+                    skip_failed_items=False,
+                    context_label=(
+                        f"revisão automática {suspect_chunk_number}/{len(suspect_chunks)} "
+                        f"({pt_count(len(suspect_chunk), 'texto suspeito', 'textos suspeitos')})"
+                    ),
                 )
                 for item in translated_suspect_chunk:
                     translations_by_index[int(item["id"])] = item
         except Exception as e:
             log_message(
-                f"  Retry seletivo falhou: {e}. Mantendo traduções válidas anteriores e gerando relatório.",
+                f"  Revisão automática falhou. Mantendo traduções válidas anteriores e gerando relatório. Motivo: {compact_log_text(e)}",
                 log_callback,
             )
             emit_error(
@@ -906,13 +1082,25 @@ def translate_file(
 
         remaining_suspects = find_untranslated_suspects(unique_entries, translations_by_index)
         if remaining_suspects:
+            emit_progress(
+                progress_callback,
+                phase="suspects_remaining",
+                input_file=str(input_file),
+                suspects_count=len(remaining_suspects),
+            )
             report_path = save_untranslated_suspect_report(debug_dir, input_file, remaining_suspects)
             log_message(
-                f"  Suspeitos restantes após retry seletivo: {len(remaining_suspects)}. Relatório: {report_path}",
+                f"  Revisão automática: {len(remaining_suspects)} suspeitos permaneceram. Relatório: {report_path}",
                 log_callback,
             )
         else:
-            log_message("  Retry seletivo resolveu todos os itens suspeitos.", log_callback)
+            emit_progress(
+                progress_callback,
+                phase="suspects_resolved",
+                input_file=str(input_file),
+                suspects_count=0,
+            )
+            log_message("  Revisão automática: todos os suspeitos foram resolvidos.", log_callback)
 
     translations = [
         translations_by_index[entry_to_unique_index[i]]
@@ -922,7 +1110,7 @@ def translate_file(
     new_lines = transform_header(new_lines, target_language)
     write_text_preserve_bom(output_file, "".join(new_lines), bom)
 
-    log_message(f"  Salvo em: {output_file}", log_callback)
+    log_message(f"  Arquivo concluído. Salvo em: {output_file}", log_callback)
     emit_progress(
         progress_callback,
         phase="file_saved",
@@ -984,15 +1172,18 @@ def main():
         print("Nenhum arquivo .yml encontrado.")
         sys.exit(1)
 
+    print("=== Tradução iniciada ===")
     print(f"Modelo: {args.model}")
+    print(f"Idioma técnico de saída: {args.target_language}")
     print(f"Entrada: {input_path}")
     print(f"Saída: {output_root}")
+    print(f"Debug: {debug_dir}")
     print(f"Arquivos encontrados: {len(files)}")
     print(f"Validação rígida de placeholders: {'ativada' if strict_placeholders else 'desativada'}")
     if glossary_text:
         print(f"Glossário: {Path(args.glossary).resolve()}")
 
-    for file in files:
+    for file_number, file in enumerate(files, start=1):
         try:
             translate_file(
                 input_file=file,
@@ -1007,14 +1198,18 @@ def main():
                 debug_dir=debug_dir,
                 strict_placeholders=strict_placeholders,
                 glossary_text=glossary_text,
+                file_number=file_number,
+                total_files=len(files),
             )
         except Exception as e:
-            print(f"\nERRO ao traduzir {file}: {e}")
-            print("O processo foi interrompido para evitar arquivo incompleto ou com placeholders quebrados.")
-            print("Dica: tente reduzir --max-chars para 1500 ou 1000 e rode novamente.")
+            print("\n=== Interrompido por erro ===")
+            print(f"Arquivo: {file}")
+            print(f"Motivo: {e}")
+            print("Ação: o processo foi interrompido para evitar arquivo incompleto ou com placeholders quebrados.")
+            print("Dica: se o erro for de lote grande, reduza --max-chars para 1500 ou 1000 e rode novamente.")
             sys.exit(1)
 
-    print("\nConcluído.")
+    print("\n=== Tradução concluída ===")
 
 
 if __name__ == "__main__":

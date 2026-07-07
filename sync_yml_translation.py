@@ -6,6 +6,7 @@ from pathlib import Path
 from translate_yml_ollama_v3 import (
     UNTRANSLATED_RETRY_INSTRUCTION,
     attach_translation_line_counts,
+    compact_log_text,
     deduplicate_entries,
     emit_error,
     emit_progress,
@@ -15,6 +16,7 @@ from translate_yml_ollama_v3 import (
     has_utf8_bom,
     log_message,
     make_chunks,
+    pt_count,
     read_text_preserve_bom,
     save_untranslated_suspect_report,
     sanitize_for_yaml_value,
@@ -236,7 +238,7 @@ def translate_entries_for_sync(
         return {}
 
     unique_entries, entry_to_unique_index = deduplicate_entries(entries)
-    attach_translation_line_counts(unique_entries, entry_to_unique_index)
+    attach_translation_line_counts(unique_entries, entry_to_unique_index, entries)
     chunks = make_chunks(unique_entries, max_chars=max_chars)
     translations_by_index = {}
 
@@ -251,8 +253,13 @@ def translate_entries_for_sync(
 
     for chunk_number, chunk in enumerate(chunks, start=1):
         translated_entries_in_chunk = translated_line_count_for_chunk(chunk)
+        context_label = (
+            f"lote de sincronização {chunk_number}/{len(chunks)} "
+            f"({pt_count(len(chunk), 'texto único', 'textos únicos')}, "
+            f"{pt_count(translated_entries_in_chunk, 'linha', 'linhas')})"
+        )
         log_message(
-            f"  Sincronização: traduzindo lote {chunk_number}/{len(chunks)} com {len(chunk)} itens...",
+            f"  {context_label}: enviando ao modelo.",
             log_callback,
         )
         emit_progress(
@@ -278,6 +285,10 @@ def translate_entries_for_sync(
             glossary_text=glossary_text,
             log_callback=log_callback,
             error_callback=error_callback,
+            progress_callback=progress_callback,
+            input_file=input_file,
+            skip_failed_items=True,
+            context_label=context_label,
         )
         for item in translated_chunk:
             translations_by_index[int(item["id"])] = item
@@ -296,8 +307,14 @@ def translate_entries_for_sync(
 
     suspects = find_untranslated_suspects(unique_entries, translations_by_index)
     if suspects:
+        emit_progress(
+            progress_callback,
+            phase="suspects_found",
+            input_file=str(input_file),
+            suspects_count=len(suspects),
+        )
         log_message(
-            f"  Sincronização: {len(suspects)} itens suspeitos de não tradução. Reenviando...",
+            f"  Revisão automática: {len(suspects)} textos parecem não ter sido traduzidos. Reenviando somente esses itens.",
             log_callback,
         )
         suspect_entries = []
@@ -310,7 +327,8 @@ def translate_entries_for_sync(
             suspect_chunks = make_chunks(suspect_entries, max_chars=min(max_chars, 1500))
             for chunk_number, chunk in enumerate(suspect_chunks, start=1):
                 log_message(
-                    f"  Sincronização: retry seletivo {chunk_number}/{len(suspect_chunks)} com {len(chunk)} itens...",
+                    f"  Revisão automática {chunk_number}/{len(suspect_chunks)}: "
+                    f"reenviando {pt_count(len(chunk), 'texto suspeito', 'textos suspeitos')}.",
                     log_callback,
                 )
                 translated_chunk = translate_chunk_with_fallback(
@@ -325,12 +343,19 @@ def translate_entries_for_sync(
                     retry_instruction=UNTRANSLATED_RETRY_INSTRUCTION,
                     log_callback=log_callback,
                     error_callback=error_callback,
+                    progress_callback=progress_callback,
+                    input_file=input_file,
+                    skip_failed_items=False,
+                    context_label=(
+                        f"revisão automática de sincronização {chunk_number}/{len(suspect_chunks)} "
+                        f"({pt_count(len(chunk), 'texto suspeito', 'textos suspeitos')})"
+                    ),
                 )
                 for item in translated_chunk:
                     translations_by_index[int(item["id"])] = item
         except Exception as e:
             log_message(
-                f"  Sincronização: retry seletivo falhou: {e}. Mantendo traduções válidas anteriores.",
+                f"  Revisão automática falhou. Mantendo traduções válidas anteriores. Motivo: {compact_log_text(e)}",
                 log_callback,
             )
             emit_error(
@@ -342,10 +367,23 @@ def translate_entries_for_sync(
 
         remaining = find_untranslated_suspects(unique_entries, translations_by_index)
         if remaining:
+            emit_progress(
+                progress_callback,
+                phase="suspects_remaining",
+                input_file=str(input_file),
+                suspects_count=len(remaining),
+            )
             report_path = save_untranslated_suspect_report(debug_dir, input_file, remaining)
             log_message(
-                f"  Sincronização: suspeitos restantes: {len(remaining)}. Relatório: {report_path}",
+                f"  Revisão automática: {len(remaining)} suspeitos permaneceram. Relatório: {report_path}",
                 log_callback,
+            )
+        else:
+            emit_progress(
+                progress_callback,
+                phase="suspects_resolved",
+                input_file=str(input_file),
+                suspects_count=0,
             )
 
     result = {}
@@ -426,7 +464,12 @@ def sync_translation_tree(
         files_total=len(source_files),
         translation_entries_total=translation_entries_total,
     )
-    log_message(f"Sincronização: arquivos originais encontrados: {len(source_files)}", log_callback)
+    log_message("[Sincronização] Iniciando comparação do original com a tradução existente.", log_callback)
+    log_message(f"  Arquivos originais encontrados: {len(source_files)}", log_callback)
+    log_message(
+        f"  Entradas novas/alteradas para traduzir: {pt_count(translation_entries_total, 'entrada', 'entradas')}",
+        log_callback,
+    )
 
     for file_index, source_file in enumerate(source_files, start=1):
         emit_progress(
@@ -436,7 +479,7 @@ def sync_translation_tree(
             total_files=len(source_files),
             input_file=str(source_file),
         )
-        log_message(f"\nSincronizando: {source_file}", log_callback)
+        log_message(f"\n[Arquivo {file_index}/{len(source_files)}] {source_file}", log_callback)
 
         source_text, source_bom = read_text_preserve_bom(source_file)
         source_lines = source_text.splitlines(True)
@@ -464,7 +507,7 @@ def sync_translation_tree(
                 base_reason = "moved"
                 summary["moved_or_renamed_files"] += 1
                 log_message(
-                    f"  Possível arquivo movido/renomeado: usando {candidate} como base "
+                    f"  Base encontrada por chaves: usando possível arquivo movido/renomeado {candidate} "
                     f"({overlap} chaves em comum, {ratio:.0%}).",
                     log_callback,
                 )
@@ -477,6 +520,10 @@ def sync_translation_tree(
             base_text, _base_bom = read_text_preserve_bom(base_file)
             translated_by_key = keyed_text_map(base_text.splitlines(True))
             used_translated_keys.add(base_rel)
+            if base_reason == "expected":
+                log_message(f"  Base existente: {base_file}", log_callback)
+        else:
+            log_message("  Base existente: nenhuma. Este arquivo será traduzido do zero.", log_callback)
 
         keyed_output = {}
         entries_to_translate = []
@@ -516,8 +563,9 @@ def sync_translation_tree(
 
         if entries_to_translate:
             log_message(
-                f"  Entradas para traduzir: {len(entries_to_translate)} "
-                f"({reused_entries} reaproveitadas, {entries_without_history} sem histórico).",
+                f"  Ação: traduzir {pt_count(len(entries_to_translate), 'entrada nova/alterada', 'entradas novas/alteradas')}; "
+                f"reaproveitar {pt_count(reused_entries, 'tradução', 'traduções')}; "
+                f"manter {pt_count(entries_without_history, 'entrada sem histórico', 'entradas sem histórico')}.",
                 log_callback,
             )
             translated_new = translate_entries_for_sync(
@@ -536,6 +584,12 @@ def sync_translation_tree(
                 progress_callback=progress_callback,
             )
             keyed_output.update(translated_new)
+        else:
+            log_message(
+                f"  Ação: nenhuma entrada nova/alterada. "
+                f"Reaproveitando {pt_count(reused_entries, 'tradução existente', 'traduções existentes')}.",
+                log_callback,
+            )
 
         new_lines = replace_keyed_entries(source_lines, keyed_output)
         new_lines = transform_header(new_lines, target_language)
@@ -578,7 +632,7 @@ def sync_translation_tree(
                 }
             )
 
-        log_message(f"  Salvo em: {expected_output_file}", log_callback)
+        log_message(f"  Resultado: arquivo {status}. Salvo em: {expected_output_file}", log_callback)
         emit_progress(
             progress_callback,
             phase="file_saved",
@@ -597,21 +651,21 @@ def sync_translation_tree(
         debug_dir.mkdir(parents=True, exist_ok=True)
         report_path.write_text("\n".join(obsolete_rels), encoding="utf-8")
         log_message(
-            f"\nArquivos traduzidos sem correspondente no original atual: {len(obsolete_rels)}. "
+            f"\n[Aviso] {len(obsolete_rels)} arquivos traduzidos não existem mais no original atual. "
             f"Relatório: {report_path}",
             log_callback,
         )
 
     manifest_path = save_manifest(output_root, next_manifest)
-    log_message(f"\nManifesto de sincronização salvo em: {manifest_path}", log_callback)
+    log_message(f"\n[Sincronização] Manifesto salvo em: {manifest_path}", log_callback)
     log_message(
-        "Resumo da sincronização: "
-        f"{summary['new_files']} arquivos novos, "
-        f"{summary['updated_files']} atualizados, "
-        f"{summary['unchanged_files']} reaproveitados, "
-        f"{summary['moved_or_renamed_files']} possíveis movidos/renomeados, "
-        f"{summary['new_entries']} entradas novas, "
-        f"{summary['changed_entries']} entradas alteradas.",
+        "[Sincronização concluída] "
+        f"Novos: {summary['new_files']} | "
+        f"Atualizados: {summary['updated_files']} | "
+        f"Reaproveitados: {summary['unchanged_files']} | "
+        f"Possíveis movidos/renomeados: {summary['moved_or_renamed_files']} | "
+        f"Entradas novas: {summary['new_entries']} | "
+        f"Entradas alteradas: {summary['changed_entries']}",
         log_callback,
     )
     return summary
