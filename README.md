@@ -33,7 +33,6 @@ ollama serve
 ## Abrir a interface gráfica
 
 ```powershell
-cd C:\traducao-llm
 py .\translate_yml_ollama_gui.py
 ```
 
