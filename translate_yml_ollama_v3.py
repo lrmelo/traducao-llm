@@ -8,6 +8,12 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from ollama_retry_feedback import (
+    build_retry_feedback,
+    classify_retry_error,
+    retry_error_fingerprint,
+    retry_feedback_mode,
+)
 from yml_placeholders import (
     MARKER_EXAMPLES,
     MARKER_PATTERN_DESCRIPTION,
@@ -417,42 +423,6 @@ def pt_count(count, singular, plural):
     return f"{count} {singular if count == 1 else plural}"
 
 
-def retry_error_fingerprint(error):
-    return re.sub(r"\s+", " ", str(error)).strip().lower()
-
-
-def build_retry_feedback(previous_error):
-    reason = str(previous_error).strip()
-    if len(reason) > 1200:
-        reason = reason[:1200].rstrip() + "..."
-
-    marker_fix_block = ""
-    if is_marker_validation_error(previous_error):
-        marker_fix_block = f"""
-
-O problema foi especificamente com marcadores protegidos.
-Os marcadores usam este formato: {MARKER_PATTERN_DESCRIPTION}.
-Exemplos: {MARKER_EXAMPLES}.
-Eles devem ser copiados literalmente, no mesmo item em que apareceram.
-Se a tradução anterior estava boa, preserve o sentido e apenas corrija os marcadores.
-""".rstrip()
-
-    return f"""
-CORREÇÃO OBRIGATÓRIA PARA ESTA NOVA TENTATIVA:
-A tentativa anterior foi recusada pelo validador local.
-Motivo da recusa: {reason}
-{marker_fix_block}
-
-Refaça a tradução do mesmo JSON de entrada corrigindo apenas esse problema.
-Não copie a resposta anterior.
-Não adicione marcadores {MARKER_PATTERN_DESCRIPTION} que não existam no item original.
-Não remova marcadores {MARKER_PATTERN_DESCRIPTION} existentes no item original.
-Não mova marcadores {MARKER_PATTERN_DESCRIPTION} para outro item.
-Mantenha exatamente os mesmos IDs e a mesma quantidade de itens.
-Responda somente com JSON válido.
-""".strip()
-
-
 def call_ollama(
     model,
     batch,
@@ -546,7 +516,7 @@ Entrada:
 """.strip()
 
     last_error = None
-    marker_failure_counts = {}
+    retry_failure_counts = {}
 
     for attempt in range(1, retries + 1):
         content = ""
@@ -570,13 +540,23 @@ Entrada:
                         log_callback,
                     )
                 else:
-                    retry_feedback = build_retry_feedback(last_error)
+                    last_error_fingerprint = retry_error_fingerprint(last_error)
+                    repeated_count = retry_failure_counts.get(last_error_fingerprint, 1)
+                    retry_kind = classify_retry_error(last_error)
+                    retry_number = max(attempt - 1, 1)
+                    feedback_mode = retry_feedback_mode(retry_number, repeated_count)
+                    retry_feedback = build_retry_feedback(
+                        last_error,
+                        attempt=attempt,
+                        repeated_count=repeated_count,
+                    )
                     attempt_user_prompt = user_prompt.replace(
                         "\nEntrada:\n",
                         f"\n{retry_feedback}\n\nEntrada:\n",
                     )
                     log_message(
-                        f"    {context_label}: tentativa {attempt}/{retries} usando feedback do erro anterior.",
+                        f"    {context_label}: tentativa {attempt}/{retries} usando feedback "
+                        f"{retry_kind}/{feedback_mode} (retry {retry_number}, repetição {repeated_count}).",
                         log_callback,
                     )
 
@@ -679,10 +659,10 @@ Entrada:
                 context_label=context_label,
                 debug_path=str(debug_path) if debug_path else "",
             )
+            fingerprint = retry_error_fingerprint(e)
+            retry_failure_counts[fingerprint] = retry_failure_counts.get(fingerprint, 0) + 1
             if is_marker_validation_error(e) and len(batch) > 1 and attempt < retries:
-                fingerprint = retry_error_fingerprint(e)
-                marker_failure_counts[fingerprint] = marker_failure_counts.get(fingerprint, 0) + 1
-                if marker_failure_counts[fingerprint] >= 2:
+                if retry_failure_counts[fingerprint] >= 2:
                     log_message(
                         f"    {context_label}: o mesmo erro de marcador repetiu. "
                         "Dividindo o lote antes de gastar todas as tentativas.",
