@@ -4,8 +4,13 @@ import re
 import time
 from pathlib import Path
 
-from translate_yml_ollama_v3 import (
+from retry_policy import (
     RECOVERABLE_FILE_ATTEMPTS,
+    can_retry_file_after_error,
+    recoverable_file_retry_delay,
+    should_skip_file_after_recovery,
+)
+from translate_yml_ollama_v3 import (
     UNTRANSLATED_RETRY_INSTRUCTION,
     attach_translation_line_counts,
     compact_log_text,
@@ -16,12 +21,10 @@ from translate_yml_ollama_v3 import (
     find_untranslated_suspects,
     find_value_span,
     has_utf8_bom,
-    is_transient_ollama_failure,
     log_message,
     make_chunks,
     pt_count,
     read_text_preserve_bom,
-    recoverable_file_retry_delay,
     save_untranslated_suspect_report,
     sanitize_for_yaml_value,
     transform_header,
@@ -593,9 +596,7 @@ def sync_translation_tree(
                     )
                     break
                 except Exception as e:
-                    if not is_transient_ollama_failure(e):
-                        raise
-                    if recovery_attempt >= RECOVERABLE_FILE_ATTEMPTS:
+                    if should_skip_file_after_recovery(e, recovery_attempt, RECOVERABLE_FILE_ATTEMPTS):
                         summary["failed_files"] += 1
                         log_message(
                             f"  Arquivo ignorado após tentativas de recuperação. "
@@ -628,6 +629,9 @@ def sync_translation_tree(
                                 }
                             )
                         break
+
+                    if not can_retry_file_after_error(e, recovery_attempt, RECOVERABLE_FILE_ATTEMPTS):
+                        raise
 
                     wait_seconds = recoverable_file_retry_delay(recovery_attempt)
                     log_message(

@@ -3,32 +3,36 @@ import json
 import re
 import sys
 import time
-import urllib.request
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from ollama_client import OLLAMA_URL, request_chat_content
 from ollama_retry_feedback import (
     build_retry_feedback,
     classify_retry_error,
-    retry_error_fingerprint,
     retry_feedback_mode,
+)
+from retry_policy import (
+    RECOVERABLE_FILE_ATTEMPTS,
+    RetryFailureTracker,
+    can_retry_file_after_error,
+    is_systemic_ollama_failure,
+    is_transient_ollama_failure,
+    ollama_attempt_retry_delay,
+    recoverable_file_retry_delay,
+    should_split_batch_after_repeated_marker_error,
 )
 from yml_placeholders import (
     MARKER_EXAMPLES,
     MARKER_PATTERN_DESCRIPTION,
     human_text_for_language_check,
-    is_marker_validation_error,
     protect_text,
     unprotect_text,
     validate_protected_tokens,
 )
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_TARGET_LANGUAGE = "spanish"
-RECOVERABLE_FILE_ATTEMPTS = 3
-RECOVERABLE_FILE_RETRY_BASE_DELAY = 15
-RECOVERABLE_FILE_RETRY_MAX_DELAY = 60
 HEADER_RE = re.compile(r'^(\s*)l_[A-Za-z0-9_]+:(\s*)$')
 
 
@@ -255,57 +259,6 @@ def save_problematic_line_report(debug_dir: Path, input_file, item, error):
     return path
 
 
-def is_transient_ollama_failure(error):
-    message = str(error).lower()
-    patterns = [
-        "urlopen error",
-        "connection refused",
-        "connection reset",
-        "connection aborted",
-        "timed out",
-        "timeout",
-        "remote end closed connection",
-        "forcibly closed",
-        "broken pipe",
-        "incomplete read",
-        "temporarily unavailable",
-        "internal server error",
-        "server error",
-        "service unavailable",
-        "bad gateway",
-        "gateway timeout",
-        "http error 500",
-        "http error 502",
-        "http error 503",
-        "http error 504",
-        "llama runner process has terminated",
-        "runner process has terminated",
-        "process has terminated",
-        "process exited",
-        "exit status",
-        "no such host",
-        "actively refused",
-        "winerror 10053",
-        "winerror 10054",
-        "winerror 10061",
-    ]
-    return any(pattern in message for pattern in patterns)
-
-
-def is_systemic_ollama_failure(error):
-    message = str(error).lower()
-    non_item_patterns = [
-        "http error",
-        "model not found",
-        "not found",
-    ]
-    return is_transient_ollama_failure(error) or any(pattern in message for pattern in non_item_patterns)
-
-
-def recoverable_file_retry_delay(attempt):
-    return min(RECOVERABLE_FILE_RETRY_BASE_DELAY * attempt, RECOVERABLE_FILE_RETRY_MAX_DELAY)
-
-
 def make_chunks(entries, max_chars):
     chunks = []
     current = []
@@ -516,7 +469,7 @@ Entrada:
 """.strip()
 
     last_error = None
-    retry_failure_counts = {}
+    retry_failure_tracker = RetryFailureTracker()
 
     for attempt in range(1, retries + 1):
         content = ""
@@ -540,8 +493,7 @@ Entrada:
                         log_callback,
                     )
                 else:
-                    last_error_fingerprint = retry_error_fingerprint(last_error)
-                    repeated_count = retry_failure_counts.get(last_error_fingerprint, 1)
+                    repeated_count = retry_failure_tracker.count(last_error) or 1
                     retry_kind = classify_retry_error(last_error)
                     retry_number = max(attempt - 1, 1)
                     feedback_mode = retry_feedback_mode(retry_number, repeated_count)
@@ -570,34 +522,15 @@ Entrada:
                     retries=retries,
                 )
 
-            payload = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": attempt_user_prompt}
-                ],
-                "stream": False,
-                "think": False,
-                "format": schema,
-                "options": {
-                    "temperature": temperature,
-                    "num_ctx": num_ctx
-                }
-            }
-            data = json.dumps(payload).encode("utf-8")
-
-            req = urllib.request.Request(
-                OLLAMA_URL,
-                data=data,
-                headers={"Content-Type": "application/json"},
-                method="POST"
+            content = request_chat_content(
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=attempt_user_prompt,
+                temperature=temperature,
+                num_ctx=num_ctx,
+                schema=schema,
+                url=OLLAMA_URL,
             )
-
-            with urllib.request.urlopen(req, timeout=900) as response:
-                raw = response.read().decode("utf-8")
-
-            result = json.loads(raw)
-            content = result["message"]["content"]
             translated = extract_items(content)
 
             expected_ids = [item["id"] for item in batch]
@@ -659,22 +592,26 @@ Entrada:
                 context_label=context_label,
                 debug_path=str(debug_path) if debug_path else "",
             )
-            fingerprint = retry_error_fingerprint(e)
-            retry_failure_counts[fingerprint] = retry_failure_counts.get(fingerprint, 0) + 1
-            if is_marker_validation_error(e) and len(batch) > 1 and attempt < retries:
-                if retry_failure_counts[fingerprint] >= 2:
-                    log_message(
-                        f"    {context_label}: o mesmo erro de marcador repetiu. "
-                        "Dividindo o lote antes de gastar todas as tentativas.",
-                        log_callback,
-                    )
-                    raise RuntimeError(
-                        f"{context_label} falhou por marcador repetido. Último erro: {e}"
-                    ) from e
+            repeated_count = retry_failure_tracker.record(e)
+            if should_split_batch_after_repeated_marker_error(
+                error=e,
+                batch_size=len(batch),
+                attempt=attempt,
+                retries=retries,
+                repeated_count=repeated_count,
+            ):
+                log_message(
+                    f"    {context_label}: o mesmo erro de marcador repetiu. "
+                    "Dividindo o lote antes de gastar todas as tentativas.",
+                    log_callback,
+                )
+                raise RuntimeError(
+                    f"{context_label} falhou por marcador repetido. Último erro: {e}"
+                ) from e
 
             if attempt < retries:
+                wait_seconds = ollama_attempt_retry_delay(e, attempt)
                 if is_transient_ollama_failure(e):
-                    wait_seconds = min(5 * attempt, 30)
                     log_message(
                         f"    {context_label}: aguardando {wait_seconds}s antes de reenviar ao Ollama.",
                         log_callback,
@@ -688,8 +625,6 @@ Entrada:
                         retries=retries,
                         wait_seconds=wait_seconds,
                     )
-                else:
-                    wait_seconds = 2
                 time.sleep(wait_seconds)
 
     raise RuntimeError(f"{context_label} falhou após {pt_count(retries, 'tentativa', 'tentativas')}. Último erro: {last_error}")
@@ -1174,7 +1109,7 @@ def translate_file_with_recovery(
                 total_files=total_files,
             )
         except Exception as e:
-            if not is_transient_ollama_failure(e) or file_attempt >= recoverable_attempts:
+            if not can_retry_file_after_error(e, file_attempt, recoverable_attempts):
                 raise
 
             wait_seconds = recoverable_file_retry_delay(file_attempt)

@@ -1,14 +1,9 @@
-import re
-
+from retry_policy import retry_error_fingerprint
 from yml_placeholders import (
     MARKER_EXAMPLES,
     MARKER_PATTERN_DESCRIPTION,
     is_marker_validation_error,
 )
-
-
-def retry_error_fingerprint(error):
-    return re.sub(r"\s+", " ", str(error)).strip().lower()
 
 
 def classify_retry_error(error):

@@ -7,11 +7,11 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from retry_policy import is_transient_ollama_failure
 from sync_yml_translation import sync_translation_tree
 from translate_yml_ollama_v3 import (
     DEFAULT_TARGET_LANGUAGE,
     extract_entries,
-    is_transient_ollama_failure,
     read_optional_text_file,
     read_text_preserve_bom,
     translate_file_with_recovery,

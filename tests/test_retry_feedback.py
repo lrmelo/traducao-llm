@@ -3,7 +3,6 @@ import unittest
 from ollama_retry_feedback import (
     build_retry_feedback,
     classify_retry_error,
-    retry_error_fingerprint,
     retry_feedback_mode,
 )
 from yml_placeholders import MarkerValidationError
@@ -37,12 +36,6 @@ class RetryFeedbackTests(unittest.TestCase):
         self.assertIn("O erro foi no formato JSON.", first_retry)
         self.assertIn("CHECKLIST OBRIGATORIO DE JSON", second_retry)
         self.assertNotEqual(first_retry, second_retry)
-
-    def test_fingerprint_is_stable_for_whitespace(self):
-        self.assertEqual(
-            retry_error_fingerprint("Erro   com\nespacos"),
-            retry_error_fingerprint("Erro com espacos"),
-        )
 
     def test_feedback_mode_is_deterministic(self):
         self.assertEqual(retry_feedback_mode(retry_number=1, repeated_count=1), "direto")
