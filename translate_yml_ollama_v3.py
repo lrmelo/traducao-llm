@@ -8,30 +8,22 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from yml_placeholders import (
+    MARKER_EXAMPLES,
+    MARKER_PATTERN_DESCRIPTION,
+    human_text_for_language_check,
+    is_marker_validation_error,
+    protect_text,
+    unprotect_text,
+    validate_protected_tokens,
+)
+
 OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_TARGET_LANGUAGE = "spanish"
 RECOVERABLE_FILE_ATTEMPTS = 3
 RECOVERABLE_FILE_RETRY_BASE_DELAY = 15
 RECOVERABLE_FILE_RETRY_MAX_DELAY = 60
 HEADER_RE = re.compile(r'^(\s*)l_[A-Za-z0-9_]+:(\s*)$')
-
-# Tokens que NUNCA devem ser traduzidos/removidos.
-# Cobre padrões comuns de arquivos de localização Paradox/CK3:
-# [culture|E], [ROOT.Char.GetName], [GetGeographicalRegion('world_india').GetName]
-# $variable$, #bold, #weak, #!, @icon!, \n, \t, {0}, {VALUE}
-PROTECTED_TOKEN_RE = re.compile(
-    r"""
-    (\[[^\[\]\r\n]+\])      |  # [qualquer_coisa_sem_quebra]
-    (\$[^$\r\n]+\$)          |  # $variavel$
-    (@[A-Za-z0-9_]+!)         |  # @icon!
-    (\#[A-Za-z0-9_]+|\#!)    |  # #bold, #weak, #P, #!, etc.
-    (\\[nrt])                 |  # \n, \r, \t literais
-    (\{[^{}\r\n]+\})            # {0}, {VALUE}, {qualquer_coisa}
-    """,
-    re.VERBOSE,
-)
-
-MASK_RE = re.compile(r"\u00a7KEEP\d{3,8}\u00a7")
 
 
 def has_utf8_bom(path: Path) -> bool:
@@ -148,68 +140,6 @@ def read_optional_text_file(path):
     return text
 
 
-def protect_text(text: str, marker_group: int = 0):
-    """
-    Troca tokens protegidos por marcadores simples antes de enviar ao modelo.
-    Depois da tradução, os marcadores são substituídos de volta pelos tokens originais.
-    """
-    tokens = []
-
-    def repl(match):
-        token = match.group(0)
-        idx = len(tokens)
-        marker = f"\u00a7KEEP{marker_group:04d}{idx:03d}\u00a7"
-        tokens.append((marker, token))
-        return marker
-
-    masked = PROTECTED_TOKEN_RE.sub(repl, text)
-    return masked, tokens
-
-
-def unprotect_text(masked_translation: str, tokens):
-    text = masked_translation
-    missing_markers = []
-
-    for marker, original_token in tokens:
-        if marker not in text:
-            missing_markers.append(marker)
-        text = text.replace(marker, original_token)
-
-    extra_markers = MASK_RE.findall(text)
-
-    if missing_markers:
-        raise ValueError(f"Marcadores protegidos ausentes na resposta: {missing_markers}")
-
-    if extra_markers:
-        raise ValueError(f"Marcadores protegidos extras na resposta: {extra_markers}")
-
-    return text
-
-
-def protected_tokens(text: str):
-    return PROTECTED_TOKEN_RE.findall(text)
-
-
-def protected_token_list(text: str):
-    return [m.group(0) for m in PROTECTED_TOKEN_RE.finditer(text)]
-
-
-def validate_protected_tokens(original_text: str, translated_text: str):
-    original_tokens = protected_token_list(original_text)
-    translated_tokens = protected_token_list(translated_text)
-
-    original_counter = Counter(original_tokens)
-    translated_counter = Counter(translated_tokens)
-
-    if original_counter != translated_counter:
-        missing = original_counter - translated_counter
-        extra = translated_counter - original_counter
-        raise ValueError(
-            "Tokens protegidos alterados. "
-            f"Faltando: {dict(missing)} | Extras: {dict(extra)}"
-        )
-
-
 ENGLISH_SIGNAL_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "can", "for", "from", "has",
     "have", "if", "in", "into", "is", "less", "more", "not", "of", "on",
@@ -219,17 +149,9 @@ ENGLISH_SIGNAL_WORDS = {
 }
 
 
-def human_text_for_language_check(text: str):
-    text = PROTECTED_TOKEN_RE.sub(" ", text)
-    text = re.sub(r"#[A-Za-z0-9_!]+", " ", text)
-    text = re.sub(r"[_$@{}|\\]", " ", text)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
-
-
 def normalize_for_untranslated_check(text: str):
     text = human_text_for_language_check(text).lower()
-    text = re.sub(r"[^a-zÃ¡Ã Ã¢Ã£Ã©ÃªÃ­Ã³Ã´ÃµÃºÃ§0-9]+", " ", text)
+    text = re.sub(r"[^a-z\u00e1\u00e0\u00e2\u00e3\u00e9\u00ea\u00ed\u00f3\u00f4\u00f5\u00fa\u00e70-9]+", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -495,21 +417,37 @@ def pt_count(count, singular, plural):
     return f"{count} {singular if count == 1 else plural}"
 
 
+def retry_error_fingerprint(error):
+    return re.sub(r"\s+", " ", str(error)).strip().lower()
+
+
 def build_retry_feedback(previous_error):
     reason = str(previous_error).strip()
     if len(reason) > 1200:
         reason = reason[:1200].rstrip() + "..."
 
+    marker_fix_block = ""
+    if is_marker_validation_error(previous_error):
+        marker_fix_block = f"""
+
+O problema foi especificamente com marcadores protegidos.
+Os marcadores usam este formato: {MARKER_PATTERN_DESCRIPTION}.
+Exemplos: {MARKER_EXAMPLES}.
+Eles devem ser copiados literalmente, no mesmo item em que apareceram.
+Se a tradução anterior estava boa, preserve o sentido e apenas corrija os marcadores.
+""".rstrip()
+
     return f"""
 CORREÇÃO OBRIGATÓRIA PARA ESTA NOVA TENTATIVA:
 A tentativa anterior foi recusada pelo validador local.
 Motivo da recusa: {reason}
+{marker_fix_block}
 
 Refaça a tradução do mesmo JSON de entrada corrigindo apenas esse problema.
 Não copie a resposta anterior.
-Não adicione marcadores §KEEP...§ que não existam no item original.
-Não remova marcadores §KEEP...§ existentes no item original.
-Não mova marcadores §KEEP...§ para outro item.
+Não adicione marcadores {MARKER_PATTERN_DESCRIPTION} que não existam no item original.
+Não remova marcadores {MARKER_PATTERN_DESCRIPTION} existentes no item original.
+Não mova marcadores {MARKER_PATTERN_DESCRIPTION} para outro item.
 Mantenha exatamente os mesmos IDs e a mesma quantidade de itens.
 Responda somente com JSON válido.
 """.strip()
@@ -535,7 +473,7 @@ def call_ollama(
         "Você é um tradutor profissional de inglês para português do Brasil. "
         "Você traduz arquivos de localização de jogos e mods. "
         "Você deve obedecer estritamente ao formato JSON solicitado. "
-        "Marcadores como §KEEP0000000§, §KEEP0001000§ e similares são códigos intocáveis."
+        f"Marcadores como {MARKER_EXAMPLES} são códigos intocáveis."
     )
 
     schema = {
@@ -595,7 +533,8 @@ REGRAS OBRIGATÓRIAS:
 - Se houver tom medieval, fantasia ou jogo, mantenha esse estilo.
 
 REGRAS CRÍTICAS SOBRE MARCADORES:
-- Não traduza, remova, duplique, reorganize internamente ou altere marcadores no formato §KEEP0000000§, §KEEP0001000§, §KEEP0002000§.
+- Não traduza, remova, duplique, reorganize internamente ou altere marcadores no formato {MARKER_PATTERN_DESCRIPTION}.
+- Exemplos de marcadores: {MARKER_EXAMPLES}.
 - Copie cada marcador exatamente como aparece.
 - Marcadores representam variáveis, tags, placeholders, ícones, cores ou comandos do jogo.
 - É obrigatório manter todos os marcadores presentes em cada item.
@@ -607,6 +546,7 @@ Entrada:
 """.strip()
 
     last_error = None
+    marker_failure_counts = {}
 
     for attempt in range(1, retries + 1):
         content = ""
@@ -698,7 +638,11 @@ Entrada:
                 translated_masked_text = translated_item.get("text", "")
 
                 if strict_placeholders:
-                    final_text = unprotect_text(translated_masked_text, source_item["_tokens"])
+                    final_text = unprotect_text(
+                        translated_masked_text,
+                        source_item["_tokens"],
+                        source_masked_text=source_item["text"],
+                    )
                     validate_protected_tokens(source_item["_original_text"], final_text)
                 else:
                     final_text = translated_masked_text
@@ -735,6 +679,19 @@ Entrada:
                 context_label=context_label,
                 debug_path=str(debug_path) if debug_path else "",
             )
+            if is_marker_validation_error(e) and len(batch) > 1 and attempt < retries:
+                fingerprint = retry_error_fingerprint(e)
+                marker_failure_counts[fingerprint] = marker_failure_counts.get(fingerprint, 0) + 1
+                if marker_failure_counts[fingerprint] >= 2:
+                    log_message(
+                        f"    {context_label}: o mesmo erro de marcador repetiu. "
+                        "Dividindo o lote antes de gastar todas as tentativas.",
+                        log_callback,
+                    )
+                    raise RuntimeError(
+                        f"{context_label} falhou por marcador repetido. Último erro: {e}"
+                    ) from e
+
             if attempt < retries:
                 if is_transient_ollama_failure(e):
                     wait_seconds = min(5 * attempt, 30)
@@ -953,11 +910,11 @@ def transform_header(lines, target_language):
     return new_lines
 
 
-UNTRANSLATED_RETRY_INSTRUCTION = """
+UNTRANSLATED_RETRY_INSTRUCTION = f"""
 Alguns itens foram reenviados porque a tradução anterior voltou igual ao inglês original.
 Traduza de fato o texto humano para português brasileiro natural.
 Mantenha nomes próprios, siglas e termos consagrados quando fizer sentido, mas não deixe frases em inglês sem tradução.
-Preserve todos os marcadores §KEEP...§ exatamente como aparecem.
+Preserve todos os marcadores {MARKER_PATTERN_DESCRIPTION} exatamente como aparecem.
 Responda somente com JSON válido.
 """.strip()
 
