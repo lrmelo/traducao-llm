@@ -43,6 +43,23 @@ DEFAULT_TARGET_LANGUAGE = "spanish"
 HEADER_RE = re.compile(r'^(\s*)l_[A-Za-z0-9_]+:(\s*)$')
 
 
+class TranslationBatchError(RuntimeError):
+    def __init__(self, message, last_error=None, invalid_response=""):
+        super().__init__(message)
+        self.last_error = last_error
+        self.invalid_response = invalid_response
+
+
+def invalid_response_from_error(error):
+    current = error
+    while current is not None:
+        invalid_response = getattr(current, "invalid_response", "")
+        if invalid_response:
+            return invalid_response
+        current = getattr(current, "__cause__", None)
+    return ""
+
+
 def has_utf8_bom(path: Path) -> bool:
     with path.open("rb") as f:
         return f.read(3) == b"\xef\xbb\xbf"
@@ -160,6 +177,7 @@ def read_optional_text_file(path):
 def save_problematic_line_report(debug_dir: Path, input_file, item, error):
     debug_dir.mkdir(parents=True, exist_ok=True)
     path = debug_dir / "linhas_problematicas_ignoradas.txt"
+    invalid_response = invalid_response_from_error(error)
     line_indexes = [
         line_index for line_index in item.get("_line_indexes", [])
         if line_index is not None
@@ -182,9 +200,19 @@ def save_problematic_line_report(debug_dir: Path, input_file, item, error):
         item.get("_original_text", ""),
         "",
     ]
+    if invalid_response:
+        if len(invalid_response) > 20000:
+            invalid_response = invalid_response[:20000].rstrip() + "\n... resposta truncada ..."
+        block.extend(
+            [
+                "Ultima resposta invalida do modelo:",
+                invalid_response,
+                "",
+            ]
+        )
 
     with path.open("a", encoding="utf-8") as f:
-        f.write("\n".join(block))
+        f.write("\n".join(block).rstrip() + "\n")
 
     return path
 
@@ -235,14 +263,6 @@ def strip_thinking_and_fences(text: str) -> str:
         text = re.sub(r"^```(?:json)?", "", text.strip(), flags=re.IGNORECASE).strip()
         text = re.sub(r"```$", "", text.strip()).strip()
     return text
-
-
-def save_debug_response(debug_dir: Path, content: str):
-    debug_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    path = debug_dir / f"ollama_resposta_invalida_{stamp}.txt"
-    path.write_text(content, encoding="utf-8")
-    return path
 
 
 def extract_items(content: str):
@@ -399,6 +419,7 @@ Entrada:
 """.strip()
 
     last_error = None
+    last_invalid_response = ""
     retry_failure_tracker = RetryFailureTracker()
 
     for attempt in range(1, retries + 1):
@@ -498,13 +519,12 @@ Entrada:
 
         except Exception as e:
             last_error = e
-            debug_path = None
             if content:
-                debug_path = save_debug_response(debug_dir, content)
-            if debug_path:
+                last_invalid_response = content
+            if content:
                 message = (
                     f"    {context_label}: tentativa {attempt}/{retries} falhou. "
-                    f"Motivo: {compact_log_text(e)} | Resposta inválida salva em: {debug_path}"
+                    f"Motivo: {compact_log_text(e)} | Resposta inválida mantida em memória."
                 )
             else:
                 message = (
@@ -520,7 +540,7 @@ Entrada:
                 message=str(e),
                 input_file=str(input_file) if input_file else "",
                 context_label=context_label,
-                debug_path=str(debug_path) if debug_path else "",
+                debug_path="",
             )
             repeated_count = retry_failure_tracker.record(e)
             if should_split_batch_after_repeated_marker_error(
@@ -535,8 +555,10 @@ Entrada:
                     "Dividindo o lote antes de gastar todas as tentativas.",
                     log_callback,
                 )
-                raise RuntimeError(
-                    f"{context_label} falhou por marcador repetido. Último erro: {e}"
+                raise TranslationBatchError(
+                    f"{context_label} falhou por marcador repetido. Último erro: {e}",
+                    last_error=e,
+                    invalid_response=last_invalid_response,
                 ) from e
 
             if attempt < retries:
@@ -557,7 +579,11 @@ Entrada:
                     )
                 time.sleep(wait_seconds)
 
-    raise RuntimeError(f"{context_label} falhou após {pt_count(retries, 'tentativa', 'tentativas')}. Último erro: {last_error}")
+    raise TranslationBatchError(
+        f"{context_label} falhou após {pt_count(retries, 'tentativa', 'tentativas')}. Último erro: {last_error}",
+        last_error=last_error,
+        invalid_response=last_invalid_response,
+    )
 
 
 def translate_chunk_with_fallback(

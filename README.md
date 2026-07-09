@@ -101,8 +101,7 @@ Importante: a sincronização gera uma nova pasta de saída. Ela não sobrescrev
 Por padrão, os arquivos ficam em `.ollama_debug`:
 
 - `erros_gui.log`: erros registrados pela interface.
-- `ollama_resposta_invalida_*.txt`: respostas inválidas retornadas pelo modelo.
-- `linhas_problematicas_ignoradas.txt`: linhas que falharam após todos os retries e foram mantidas no original.
+- `linhas_problematicas_ignoradas.txt`: linhas que falharam após todos os retries e foram mantidas no original. Quando houver uma resposta inválida útil para diagnóstico, a última resposta do modelo é anexada nesse relatório.
 - `suspeitos_nao_traduzidos_*.txt`: textos que podem ter voltado sem tradução.
 - `arquivos_traduzidos_obsoletos.txt`: arquivos traduzidos que não existem mais no original atualizado.
 
