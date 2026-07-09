@@ -1219,7 +1219,7 @@ class TranslatorApp:
             if event.get("file_index"):
                 self.completed_files = int(event.get("file_index") or self.completed_files)
             self.attempt_status_var.set("Tentativa: -")
-            self.set_last_action("Arquivo salvo.")
+            self.set_last_action(event.get("completion_message") or "Arquivo salvo.")
 
         self.update_overall_progress(current_file_index=int(event.get("file_index") or 0))
 

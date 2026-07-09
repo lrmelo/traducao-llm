@@ -12,7 +12,9 @@ from retry_policy import (
 )
 from translate_yml_ollama_v3 import (
     attach_translation_line_counts,
+    build_file_completion_details,
     compact_log_text,
+    count_skipped_translation_lines,
     deduplicate_entries,
     emit_error,
     emit_progress,
@@ -31,6 +33,7 @@ from translate_yml_ollama_v3 import (
     translated_line_count_for_chunk,
     write_text_preserve_bom,
 )
+from untranslated_detection import issue_counts
 
 
 MANIFEST_NAME = ".traducao_sync_manifest.json"
@@ -240,7 +243,12 @@ def translate_entries_for_sync(
     progress_callback=None,
 ):
     if not entries:
-        return {}
+        return {}, {
+            "entries_total": 0,
+            "skipped_lines": 0,
+            "pending_untranslated": 0,
+            "pending_suspects": 0,
+        }
 
     unique_entries, entry_to_unique_index = deduplicate_entries(entries)
     attach_translation_line_counts(unique_entries, entry_to_unique_index, entries)
@@ -310,7 +318,7 @@ def translate_entries_for_sync(
             unique_entries_total=len(unique_entries),
         )
 
-    review_untranslated_issues(
+    remaining_issues = review_untranslated_issues(
         unique_entries=unique_entries,
         translations_by_index=translations_by_index,
         model=model,
@@ -328,13 +336,20 @@ def translate_entries_for_sync(
         context_prefix="revisão automática de sincronização",
         error_phase="sync_selective_retry",
     )
+    remaining_counts = issue_counts(remaining_issues)
+    skipped_lines = count_skipped_translation_lines(unique_entries, translations_by_index)
 
     result = {}
     for entry_index, entry in enumerate(entries):
         unique_index = entry_to_unique_index[entry_index]
         translated = translations_by_index[unique_index]["text"]
         result[entry["key"]] = translated
-    return result
+    return result, {
+        "entries_total": len(entries),
+        "skipped_lines": skipped_lines,
+        "pending_untranslated": remaining_counts["untranslated"],
+        "pending_suspects": remaining_counts["suspect"],
+    }
 
 
 def sync_translation_tree(
@@ -475,6 +490,11 @@ def sync_translation_tree(
         file_changed = False
         reused_entries = 0
         entries_without_history = 0
+        translation_completion = {
+            "skipped_lines": 0,
+            "pending_untranslated": 0,
+            "pending_suspects": 0,
+        }
 
         for entry in source_entries:
             key = entry["key"]
@@ -515,7 +535,7 @@ def sync_translation_tree(
             translated_new = None
             for recovery_attempt in range(1, RECOVERABLE_FILE_ATTEMPTS + 1):
                 try:
-                    translated_new = translate_entries_for_sync(
+                    translated_new, translation_completion = translate_entries_for_sync(
                         entries=entries_to_translate,
                         model=model,
                         max_chars=max_chars,
@@ -635,6 +655,14 @@ def sync_translation_tree(
             summary["unchanged_files"] += 1
             status = "reaproveitado"
 
+        completion = build_file_completion_details(
+            output_file=expected_output_file,
+            entries_total=len(source_entries),
+            skipped_lines=translation_completion["skipped_lines"],
+            pending_untranslated=translation_completion["pending_untranslated"],
+            pending_suspects=translation_completion["pending_suspects"],
+        )
+
         if result_callback:
             result_callback(
                 {
@@ -645,10 +673,12 @@ def sync_translation_tree(
                     "new_or_changed_entries": len(entries_to_translate),
                     "reused_entries": reused_entries,
                     "without_history": entries_without_history,
+                    **completion,
                 }
             )
 
-        log_message(f"  Resultado: arquivo {status}. Salvo em: {expected_output_file}", log_callback)
+        log_message(f"  Resultado: arquivo {status}.", log_callback)
+        log_message(f"  {completion['completion_message']}", log_callback)
         emit_progress(
             progress_callback,
             phase="file_saved",
@@ -656,6 +686,7 @@ def sync_translation_tree(
             total_files=len(source_files),
             input_file=str(source_file),
             output_file=str(expected_output_file),
+            **completion,
         )
 
     existing_translated_rels = set(translated_index)

@@ -326,6 +326,62 @@ def pt_count(count, singular, plural):
     return f"{count} {singular if count == 1 else plural}"
 
 
+def count_skipped_translation_lines(unique_entries, translations_by_index):
+    total = 0
+    for unique_index, item in translations_by_index.items():
+        if not item.get("skipped_due_error"):
+            continue
+        try:
+            entry = unique_entries[int(unique_index)]
+            total += int(entry.get("_translation_line_count", 1))
+        except (IndexError, TypeError, ValueError):
+            total += 1
+    return total
+
+
+def build_file_completion_details(
+    output_file,
+    entries_total,
+    skipped_lines=0,
+    pending_untranslated=0,
+    pending_suspects=0,
+):
+    skipped_lines = max(int(skipped_lines or 0), 0)
+    pending_untranslated = max(int(pending_untranslated or 0), 0)
+    pending_suspects = max(int(pending_suspects or 0), 0)
+    is_partial = bool(skipped_lines or pending_untranslated or pending_suspects)
+
+    if is_partial:
+        parts = []
+        if skipped_lines:
+            parts.append(f"{pt_count(skipped_lines, 'linha ignorada', 'linhas ignoradas')}")
+        if pending_untranslated:
+            parts.append(f"{pt_count(pending_untranslated, 'não traduzido pendente', 'não traduzidos pendentes')}")
+        if pending_suspects:
+            parts.append(f"{pt_count(pending_suspects, 'suspeito pendente', 'suspeitos pendentes')}")
+        message = (
+            "Sucesso: tradução parcial salva. "
+            f"Pendências: {', '.join(parts)}. "
+            f"Salvo em: {output_file}"
+        )
+        status = "partial"
+    else:
+        if entries_total:
+            processed = pt_count(entries_total, "linha traduzível processada", "linhas traduzíveis processadas")
+            message = f"Sucesso: tradução completa salva. {processed}. Salvo em: {output_file}"
+        else:
+            message = f"Sucesso: tradução completa salva. Nenhuma linha traduzível neste arquivo. Salvo em: {output_file}"
+        status = "complete"
+
+    return {
+        "completion_status": status,
+        "completion_message": message,
+        "skipped_lines": skipped_lines,
+        "pending_untranslated": pending_untranslated,
+        "pending_suspects": pending_suspects,
+    }
+
+
 def call_ollama(
     model,
     batch,
@@ -974,7 +1030,8 @@ def translate_file(
     if not entries:
         new_lines = transform_header(lines, target_language)
         write_text_preserve_bom(output_file, "".join(new_lines), bom)
-        log_message("  Nada para traduzir neste arquivo. Cabeçalho ajustado e arquivo salvo.", log_callback)
+        completion = build_file_completion_details(output_file, entries_total=0)
+        log_message(f"  {completion['completion_message']}", log_callback)
         emit_progress(
             progress_callback,
             phase="file_saved",
@@ -982,6 +1039,7 @@ def translate_file(
             output_file=str(output_file),
             entries_total=0,
             chunks_total=0,
+            **completion,
         )
         return output_file
 
@@ -1050,7 +1108,7 @@ def translate_file(
             unique_entries_total=len(unique_entries),
         )
 
-    review_untranslated_issues(
+    remaining_issues = review_untranslated_issues(
         unique_entries=unique_entries,
         translations_by_index=translations_by_index,
         model=model,
@@ -1068,6 +1126,8 @@ def translate_file(
         context_prefix="revisão automática",
         error_phase="selective_retry",
     )
+    remaining_counts = issue_counts(remaining_issues)
+    skipped_lines = count_skipped_translation_lines(unique_entries, translations_by_index)
 
     translations = [
         translations_by_index[entry_to_unique_index[i]]
@@ -1077,7 +1137,14 @@ def translate_file(
     new_lines = transform_header(new_lines, target_language)
     write_text_preserve_bom(output_file, "".join(new_lines), bom)
 
-    log_message(f"  Arquivo concluído. Salvo em: {output_file}", log_callback)
+    completion = build_file_completion_details(
+        output_file=output_file,
+        entries_total=len(entries),
+        skipped_lines=skipped_lines,
+        pending_untranslated=remaining_counts["untranslated"],
+        pending_suspects=remaining_counts["suspect"],
+    )
+    log_message(f"  {completion['completion_message']}", log_callback)
     emit_progress(
         progress_callback,
         phase="file_saved",
@@ -1086,6 +1153,7 @@ def translate_file(
         entries_total=len(entries),
         unique_entries_total=len(unique_entries),
         chunks_total=len(chunks),
+        **completion,
     )
     return output_file
 
