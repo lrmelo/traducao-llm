@@ -39,6 +39,7 @@ from yml_placeholders import (
     validate_protected_tokens,
 )
 
+DEFAULT_MODEL = "qwen3:14b"
 DEFAULT_TARGET_LANGUAGE = "spanish"
 HEADER_RE = re.compile(r'^(\s*)l_[A-Za-z0-9_]+:(\s*)$')
 
@@ -1235,7 +1236,7 @@ def main():
     parser = argparse.ArgumentParser(description="Traduz arquivos .yml de localização usando Ollama local.")
     parser.add_argument("--input", required=True, help="Pasta ou arquivo .yml de entrada.")
     parser.add_argument("--output", required=True, help="Pasta de saída.")
-    parser.add_argument("--model", default="qwen3:8b", help="Modelo do Ollama.")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Modelo do Ollama. Padrão: {DEFAULT_MODEL}")
     parser.add_argument(
         "--target-language",
         default=DEFAULT_TARGET_LANGUAGE,

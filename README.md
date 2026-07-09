@@ -16,12 +16,12 @@ Ela foi pensada principalmente para arquivos de localização de jogos e mods, c
 
 - Python 3.10 ou mais recente.
 - Ollama instalado.
-- Um modelo baixado no Ollama, por exemplo `qwen3:8b`.
+- Um modelo baixado no Ollama. O padrão do projeto é `qwen3:14b`.
 
 Para baixar um modelo:
 
 ```powershell
-ollama pull qwen3:8b
+ollama pull qwen3:14b
 ```
 
 Se o Ollama não estiver aberto, inicie:
@@ -31,6 +31,8 @@ ollama serve
 ```
 
 ## Abrir a interface gráfica
+
+Dentro da pasta do projeto execute
 
 ```powershell
 py .\translate_yml_ollama_gui.py
@@ -49,7 +51,7 @@ Na interface você pode configurar:
 
 ```powershell
 cd C:\traducao-llm
-py .\translate_yml_ollama_v3.py --input .\entrada --output .\saida --target-language spanish --model qwen3:8b --temperature 0 --max-chars 3000 --retries 5
+py .\translate_yml_ollama_v3.py --input .\entrada --output .\saida --target-language spanish --model qwen3:14b --temperature 0 --max-chars 3000 --retries 5
 ```
 
 ## Trocar o modelo
