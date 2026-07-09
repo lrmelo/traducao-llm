@@ -16,7 +16,7 @@ Ela foi pensada principalmente para arquivos de localização de jogos e mods, c
 
 - Python 3.10 ou mais recente.
 - Ollama instalado.
-- Um modelo baixado no Ollama. O padrão do projeto é `qwen3:14b`.
+- Um modelo baixado no Ollama. O padrão do projeto é `qwen3:14b`. Recomendado usar um modelo semelhante ou melhor.
 
 Para baixar um modelo:
 
@@ -44,7 +44,7 @@ Na interface você pode configurar:
 - `Saída`: pasta onde os arquivos traduzidos serão criados.
 - `Debug`: pasta onde logs e respostas inválidas serão salvos.
 - `Modelo`: modelo do Ollama que será usado.
-- `Idioma alvo`: por padrão `spanish`, para usar o slot espanhol do CK3/AGOT com textos em português.
+- `Idioma alvo`: Traduz para portugues, mas pastas e algumas linhas podem estar com `spanish`, para usar o slot espanhol do CK3/AGOT, isso não significa que o texto será traduzido para espanhol, é apenas uma nomenclatura necessaria para a tradução funcionar.
 - `Glossário / guia de estilo`: arquivo `.txt` opcional com regras de tradução.
 
 ## Traduzir pelo terminal (opcional)
