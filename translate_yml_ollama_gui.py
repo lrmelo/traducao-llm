@@ -34,6 +34,7 @@ class TranslatorApp:
         self.running = False
         self.error_events = {}
         self.problem_events = {}
+        self.pending_issue_counts = {}
         self.total_files = 0
         self.completed_files = 0
         self.current_debug_dir = self.base_dir / ".ollama_debug"
@@ -61,7 +62,7 @@ class TranslatorApp:
         self.translation_progress_var = tk.StringVar(value="0% - 0 de 0 linhas")
         self.attempt_status_var = tk.StringVar(value="Tentativa: -")
         self.last_action_var = tk.StringVar(value="Última ação: aguardando")
-        self.problem_summary_var = tk.StringVar(value="Retries: 0 | Divisões: 0 | Ignoradas: 0 | Não traduzidos: 0 | Suspeitos: 0")
+        self.problem_summary_var = tk.StringVar(value="Retries: 0 | Divisões: 0 | Ignoradas: 0 | Pendentes: 0 não trad. | 0 suspeitos")
         self.total_translation_entries = 0
         self.completed_translation_entries = 0
         self.current_file_progress_start = 0
@@ -643,6 +644,7 @@ class TranslatorApp:
             for item in self.problem_tree.get_children():
                 self.problem_tree.delete(item)
         self.problem_events.clear()
+        self.pending_issue_counts.clear()
         if hasattr(self, "problem_detail"):
             self.problem_detail.configure(state="normal")
             self.problem_detail.delete("1.0", "end")
@@ -995,13 +997,30 @@ class TranslatorApp:
     def set_last_action(self, text):
         self.last_action_var.set("Última ação: " + self.compact_ui_text(text, 150))
 
+    def issue_key_for_event(self, event):
+        return event.get("input_file") or event.get("output_file") or "__global__"
+
+    def set_pending_issues(self, event):
+        key = self.issue_key_for_event(event)
+        self.pending_issue_counts[key] = {
+            "untranslated": max(int(event.get("untranslated_count") or 0), 0),
+            "suspects": max(int(event.get("suspects_count") or 0), 0),
+        }
+        self.update_problem_summary()
+
     def update_problem_summary(self):
+        self.untranslated_count = sum(
+            item.get("untranslated", 0) for item in self.pending_issue_counts.values()
+        )
+        self.suspect_count = sum(
+            item.get("suspects", 0) for item in self.pending_issue_counts.values()
+        )
         self.problem_summary_var.set(
             f"Retries: {self.retry_count} | "
             f"Divisões: {self.batch_split_count} | "
             f"Ignoradas: {self.skipped_line_count} | "
-            f"Não traduzidos: {self.untranslated_count} | "
-            f"Suspeitos: {self.suspect_count}"
+            f"Pendentes: {self.untranslated_count} não trad. | "
+            f"{self.suspect_count} suspeitos"
         )
 
     def count_line_numbers(self, line_numbers):
@@ -1164,9 +1183,7 @@ class TranslatorApp:
             untranslated = int(event.get("untranslated_count") or 0)
             suspects = int(event.get("suspects_count") or 0)
             retryable = int(event.get("retryable_count") or 0)
-            self.untranslated_count += untranslated
-            self.suspect_count += suspects
-            self.update_problem_summary()
+            self.set_pending_issues(event)
             if retryable:
                 self.set_last_action(
                     f"{untranslated} textos não traduzidos e {suspects} suspeitos encontrados. "
@@ -1180,11 +1197,13 @@ class TranslatorApp:
         elif phase == "suspects_remaining":
             untranslated = int(event.get("untranslated_count") or 0)
             suspects = int(event.get("suspects_count") or 0)
+            self.set_pending_issues(event)
             self.set_last_action(
                 f"{untranslated} não traduzidos e {suspects} suspeitos permaneceram após revisão automática."
             )
             self.add_problem_event(event)
         elif phase == "suspects_resolved":
+            self.set_pending_issues(event)
             self.set_last_action("Revisão automática resolveu os textos claramente não traduzidos.")
             self.add_problem_event(event)
         elif phase == "chunk_completed":
