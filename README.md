@@ -47,7 +47,9 @@ Na interface você pode configurar:
 - `Idioma alvo`: por padrão `spanish`, para usar o slot espanhol do CK3/AGOT com textos em português.
 - `Glossário / guia de estilo`: arquivo `.txt` opcional com regras de tradução.
 
-## Traduzir pelo terminal
+## Traduzir pelo terminal (opcional)
+
+Esta forma é apenas para quem prefere linha de comando ou quer automatizar alguma execução. Para uso normal, é melhor usar a interface gráfica, porque nela fica mais fácil acompanhar progresso, retries, erros e relatórios.
 
 ```powershell
 cd C:\traducao-llm
