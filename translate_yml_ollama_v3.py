@@ -23,10 +23,17 @@ from retry_policy import (
     recoverable_file_retry_delay,
     should_split_batch_after_repeated_marker_error,
 )
+from untranslated_detection import (
+    CATEGORY_SUSPECT,
+    find_untranslated_issues,
+    issue_counts,
+    reportable_untranslated_issues,
+    retryable_untranslated_issues,
+    save_untranslated_issue_report,
+)
 from yml_placeholders import (
     MARKER_EXAMPLES,
     MARKER_PATTERN_DESCRIPTION,
-    human_text_for_language_check,
     protect_text,
     unprotect_text,
     validate_protected_tokens,
@@ -148,83 +155,6 @@ def read_optional_text_file(path):
     if len(text) > 12000:
         text = text[:12000].rstrip()
     return text
-
-
-ENGLISH_SIGNAL_WORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "can", "for", "from", "has",
-    "have", "if", "in", "into", "is", "less", "more", "not", "of", "on",
-    "or", "our", "several", "that", "the", "their", "them", "these", "this",
-    "to", "unlock", "unlocks", "war", "when", "whose", "will", "with",
-    "your", "yours",
-}
-
-
-def normalize_for_untranslated_check(text: str):
-    text = human_text_for_language_check(text).lower()
-    text = re.sub(r"[^a-z\u00e1\u00e0\u00e2\u00e3\u00e9\u00ea\u00ed\u00f3\u00f4\u00f5\u00fa\u00e70-9]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def looks_like_untranslated_english(original_text: str, translated_text: str):
-    original_normalized = normalize_for_untranslated_check(original_text)
-    translated_normalized = normalize_for_untranslated_check(translated_text)
-
-    if not original_normalized or original_normalized != translated_normalized:
-        return False
-
-    words = re.findall(r"[A-Za-z]+", human_text_for_language_check(original_text).lower())
-    if len(words) < 3:
-        return False
-
-    signal_count = sum(1 for word in words if word in ENGLISH_SIGNAL_WORDS)
-    return signal_count >= 1
-
-
-def find_untranslated_suspects(unique_entries, translations_by_index):
-    suspects = []
-    for unique_index, entry in enumerate(unique_entries):
-        translated_item = translations_by_index.get(unique_index)
-        if not translated_item:
-            continue
-        if translated_item.get("skipped_due_error"):
-            continue
-        if looks_like_untranslated_english(entry["text"], translated_item["text"]):
-            suspects.append(
-                {
-                    "unique_index": unique_index,
-                    "line_index": entry["line_index"],
-                    "original": entry["text"],
-                    "translated": translated_item["text"],
-                }
-            )
-    return suspects
-
-
-def save_untranslated_suspect_report(debug_dir: Path, input_file: Path, suspects):
-    debug_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", input_file.name)
-    path = debug_dir / f"suspeitos_nao_traduzidos_{safe_name}_{stamp}.txt"
-
-    lines = [
-        f"Arquivo: {input_file}",
-        f"Itens suspeitos restantes: {len(suspects)}",
-        "",
-    ]
-
-    for suspect in suspects:
-        lines.extend(
-            [
-                f"Linha: {suspect['line_index'] + 1}",
-                f"Índice único: {suspect['unique_index']}",
-                f"Original: {suspect['original']}",
-                f"Tradução atual: {suspect['translated']}",
-                "",
-            ]
-        )
-
-    path.write_text("\n".join(lines), encoding="utf-8")
-    return path
 
 
 def save_problematic_line_report(debug_dir: Path, input_file, item, error):
@@ -834,6 +764,137 @@ Responda somente com JSON válido.
 """.strip()
 
 
+def review_untranslated_issues(
+    unique_entries,
+    translations_by_index,
+    model,
+    max_chars,
+    temperature,
+    num_ctx,
+    retries,
+    debug_dir,
+    strict_placeholders,
+    glossary_text,
+    input_file,
+    log_callback=None,
+    error_callback=None,
+    progress_callback=None,
+    context_prefix="revisão automática",
+    error_phase="selective_retry",
+):
+    issues = find_untranslated_issues(unique_entries, translations_by_index)
+    if not issues:
+        return []
+
+    counts = issue_counts(issues)
+    retry_issues = retryable_untranslated_issues(issues)
+    suspect_issues = [issue for issue in issues if issue.get("category") == CATEGORY_SUSPECT]
+
+    emit_progress(
+        progress_callback,
+        phase="suspects_found",
+        input_file=str(input_file),
+        untranslated_count=counts["untranslated"],
+        suspects_count=counts["suspect"],
+        accepted_equal_count=counts["accepted_equal"],
+        retryable_count=len(retry_issues),
+    )
+
+    if retry_issues:
+        log_message(
+            f"  Revisão automática: {counts['untranslated']} textos claramente não traduzidos "
+            f"e {counts['suspect']} suspeitos encontrados. Reenviando somente os claramente não traduzidos.",
+            log_callback,
+        )
+        retry_entries = []
+        for issue in retry_issues:
+            entry = dict(unique_entries[issue["unique_index"]])
+            entry["_translation_id"] = issue["unique_index"]
+            retry_entries.append(entry)
+
+        try:
+            retry_chunks = make_chunks(retry_entries, max_chars=min(max_chars, 1500))
+            for chunk_number, chunk in enumerate(retry_chunks, start=1):
+                log_message(
+                    f"  {context_prefix} {chunk_number}/{len(retry_chunks)}: "
+                    f"reenviando {pt_count(len(chunk), 'texto não traduzido', 'textos não traduzidos')}.",
+                    log_callback,
+                )
+                translated_chunk = translate_chunk_with_fallback(
+                    model=model,
+                    batch=chunk,
+                    temperature=temperature,
+                    num_ctx=num_ctx,
+                    retries=retries,
+                    debug_dir=debug_dir,
+                    strict_placeholders=strict_placeholders,
+                    glossary_text=glossary_text,
+                    retry_instruction=UNTRANSLATED_RETRY_INSTRUCTION,
+                    log_callback=log_callback,
+                    error_callback=error_callback,
+                    progress_callback=progress_callback,
+                    input_file=input_file,
+                    skip_failed_items=False,
+                    context_label=(
+                        f"{context_prefix} {chunk_number}/{len(retry_chunks)} "
+                        f"({pt_count(len(chunk), 'texto não traduzido', 'textos não traduzidos')})"
+                    ),
+                )
+                for item in translated_chunk:
+                    translations_by_index[int(item["id"])] = item
+        except Exception as e:
+            log_message(
+                f"  Revisão automática falhou. Mantendo traduções válidas anteriores e gerando relatório. Motivo: {compact_log_text(e)}",
+                log_callback,
+            )
+            emit_error(
+                error_callback,
+                phase=error_phase,
+                message=str(e),
+                input_file=str(input_file),
+            )
+    elif suspect_issues:
+        log_message(
+            f"  Revisão automática: {len(suspect_issues)} textos suspeitos encontrados. "
+            "Eles parecem termos curtos ou nomes; serão enviados ao relatório sem retry automático.",
+            log_callback,
+        )
+
+    remaining_issues = reportable_untranslated_issues(
+        find_untranslated_issues(unique_entries, translations_by_index)
+    )
+    remaining_counts = issue_counts(remaining_issues)
+    if remaining_issues:
+        emit_progress(
+            progress_callback,
+            phase="suspects_remaining",
+            input_file=str(input_file),
+            untranslated_count=remaining_counts["untranslated"],
+            suspects_count=remaining_counts["suspect"],
+            accepted_equal_count=remaining_counts["accepted_equal"],
+            retryable_count=remaining_counts["untranslated"],
+        )
+        report_path = save_untranslated_issue_report(debug_dir, input_file, remaining_issues)
+        log_message(
+            f"  Revisão automática: {remaining_counts['untranslated']} não traduzidos e "
+            f"{remaining_counts['suspect']} suspeitos permaneceram. Relatório: {report_path}",
+            log_callback,
+        )
+    else:
+        emit_progress(
+            progress_callback,
+            phase="suspects_resolved",
+            input_file=str(input_file),
+            untranslated_count=0,
+            suspects_count=0,
+            accepted_equal_count=0,
+            retryable_count=0,
+        )
+        log_message("  Revisão automática: todos os textos claramente não traduzidos foram resolvidos.", log_callback)
+
+    return remaining_issues
+
+
 def translate_file(
     input_file,
     input_root,
@@ -963,88 +1024,24 @@ def translate_file(
             unique_entries_total=len(unique_entries),
         )
 
-    untranslated_suspects = find_untranslated_suspects(unique_entries, translations_by_index)
-    if untranslated_suspects:
-        emit_progress(
-            progress_callback,
-            phase="suspects_found",
-            input_file=str(input_file),
-            suspects_count=len(untranslated_suspects),
-        )
-        log_message(
-            f"  Revisão automática: {len(untranslated_suspects)} textos parecem não ter sido traduzidos. Reenviando somente esses itens.",
-            log_callback,
-        )
-        suspect_entries = []
-        for suspect in untranslated_suspects:
-            entry = dict(unique_entries[suspect["unique_index"]])
-            entry["_translation_id"] = suspect["unique_index"]
-            suspect_entries.append(entry)
-
-        suspect_chunks = make_chunks(suspect_entries, max_chars=min(max_chars, 1500))
-
-        try:
-            for suspect_chunk_number, suspect_chunk in enumerate(suspect_chunks, start=1):
-                log_message(
-                    f"  Revisão automática {suspect_chunk_number}/{len(suspect_chunks)}: "
-                    f"reenviando {pt_count(len(suspect_chunk), 'texto suspeito', 'textos suspeitos')}.",
-                    log_callback,
-                )
-                translated_suspect_chunk = translate_chunk_with_fallback(
-                    model=model,
-                    batch=suspect_chunk,
-                    temperature=temperature,
-                    num_ctx=num_ctx,
-                    retries=retries,
-                    debug_dir=debug_dir,
-                    strict_placeholders=strict_placeholders,
-                    glossary_text=glossary_text,
-                    retry_instruction=UNTRANSLATED_RETRY_INSTRUCTION,
-                    log_callback=log_callback,
-                    error_callback=error_callback,
-                    progress_callback=progress_callback,
-                    input_file=input_file,
-                    skip_failed_items=False,
-                    context_label=(
-                        f"revisão automática {suspect_chunk_number}/{len(suspect_chunks)} "
-                        f"({pt_count(len(suspect_chunk), 'texto suspeito', 'textos suspeitos')})"
-                    ),
-                )
-                for item in translated_suspect_chunk:
-                    translations_by_index[int(item["id"])] = item
-        except Exception as e:
-            log_message(
-                f"  Revisão automática falhou. Mantendo traduções válidas anteriores e gerando relatório. Motivo: {compact_log_text(e)}",
-                log_callback,
-            )
-            emit_error(
-                error_callback,
-                phase="selective_retry",
-                message=str(e),
-                input_file=str(input_file),
-            )
-
-        remaining_suspects = find_untranslated_suspects(unique_entries, translations_by_index)
-        if remaining_suspects:
-            emit_progress(
-                progress_callback,
-                phase="suspects_remaining",
-                input_file=str(input_file),
-                suspects_count=len(remaining_suspects),
-            )
-            report_path = save_untranslated_suspect_report(debug_dir, input_file, remaining_suspects)
-            log_message(
-                f"  Revisão automática: {len(remaining_suspects)} suspeitos permaneceram. Relatório: {report_path}",
-                log_callback,
-            )
-        else:
-            emit_progress(
-                progress_callback,
-                phase="suspects_resolved",
-                input_file=str(input_file),
-                suspects_count=0,
-            )
-            log_message("  Revisão automática: todos os suspeitos foram resolvidos.", log_callback)
+    review_untranslated_issues(
+        unique_entries=unique_entries,
+        translations_by_index=translations_by_index,
+        model=model,
+        max_chars=max_chars,
+        temperature=temperature,
+        num_ctx=num_ctx,
+        retries=retries,
+        debug_dir=debug_dir,
+        strict_placeholders=strict_placeholders,
+        glossary_text=glossary_text,
+        input_file=input_file,
+        log_callback=log_callback,
+        error_callback=error_callback,
+        progress_callback=progress_callback,
+        context_prefix="revisão automática",
+        error_phase="selective_retry",
+    )
 
     translations = [
         translations_by_index[entry_to_unique_index[i]]

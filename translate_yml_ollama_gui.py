@@ -61,13 +61,14 @@ class TranslatorApp:
         self.translation_progress_var = tk.StringVar(value="0% - 0 de 0 linhas")
         self.attempt_status_var = tk.StringVar(value="Tentativa: -")
         self.last_action_var = tk.StringVar(value="Última ação: aguardando")
-        self.problem_summary_var = tk.StringVar(value="Retries: 0 | Divisões: 0 | Ignoradas: 0 | Suspeitos: 0")
+        self.problem_summary_var = tk.StringVar(value="Retries: 0 | Divisões: 0 | Ignoradas: 0 | Não traduzidos: 0 | Suspeitos: 0")
         self.total_translation_entries = 0
         self.completed_translation_entries = 0
         self.current_file_progress_start = 0
         self.retry_count = 0
         self.batch_split_count = 0
         self.skipped_line_count = 0
+        self.untranslated_count = 0
         self.suspect_count = 0
 
         self.configure_style()
@@ -292,7 +293,7 @@ class TranslatorApp:
         problem_frame.columnconfigure(0, weight=1)
         ttk.Label(
             problem_frame,
-            text="Acompanhe retries, divisões de lote, linhas ignoradas e suspeitos sem ler o log completo.",
+            text="Acompanhe retries, divisões de lote, linhas ignoradas, não traduzidos e suspeitos sem ler o log completo.",
             style="Muted.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(0, 8))
 
@@ -661,6 +662,7 @@ class TranslatorApp:
         self.retry_count = 0
         self.batch_split_count = 0
         self.skipped_line_count = 0
+        self.untranslated_count = 0
         self.suspect_count = 0
         self.count_status_var.set("0 de 0 arquivos")
         self.chunk_status_var.set("0 de 0 lotes")
@@ -998,6 +1000,7 @@ class TranslatorApp:
             f"Retries: {self.retry_count} | "
             f"Divisões: {self.batch_split_count} | "
             f"Ignoradas: {self.skipped_line_count} | "
+            f"Não traduzidos: {self.untranslated_count} | "
             f"Suspeitos: {self.suspect_count}"
         )
 
@@ -1022,11 +1025,11 @@ class TranslatorApp:
         if phase in {"selective_retry", "sync_selective_retry"}:
             return "Revisão automática"
         if phase == "suspects_found":
-            return "Suspeitos"
+            return "Não traduzidos/suspeitos"
         if phase == "suspects_remaining":
-            return "Suspeitos restantes"
+            return "Pendências de tradução"
         if phase == "suspects_resolved":
-            return "Suspeitos resolvidos"
+            return "Não traduzidos resolvidos"
         return self.human_error_phase(phase)
 
     def problem_reference_for_event(self, event):
@@ -1040,7 +1043,9 @@ class TranslatorApp:
         if phase in {"file_skipped_after_recovery", "sync_file_skipped_after_recovery"}:
             return "Falha após recuperação"
         if phase in {"suspects_found", "suspects_remaining", "suspects_resolved"}:
-            return f"{event.get('suspects_count', 0)} suspeitos"
+            untranslated = int(event.get("untranslated_count") or 0)
+            suspects = int(event.get("suspects_count") or 0)
+            return f"{untranslated} não traduzidos | {suspects} suspeitos"
         return ""
 
     def problem_action_for_event(self, event):
@@ -1069,11 +1074,14 @@ class TranslatorApp:
         if phase in {"file_skipped_after_recovery", "sync_file_skipped_after_recovery"}:
             return "Arquivo não foi salvo; execução continuou nos próximos arquivos."
         if phase in {"selective_retry", "sync_selective_retry"}:
-            return "Traduções válidas mantidas; revisar relatório de suspeitos."
+            return "Traduções válidas mantidas; revisar relatório de pendências."
         if phase == "suspects_found":
-            return "Reenviando suspeitos para revisão automática."
+            retryable = int(event.get("retryable_count") or 0)
+            if retryable:
+                return "Reenviando textos claramente não traduzidos; suspeitos ficam para relatório."
+            return "Suspeitos registrados para relatório; sem retry automático."
         if phase == "suspects_remaining":
-            return "Revisar relatório de suspeitos após a execução."
+            return "Revisar relatório de não traduzidos/suspeitos após a execução."
         if phase == "suspects_resolved":
             return "Nenhuma ação necessária."
         return "Ver detalhes."
@@ -1153,17 +1161,31 @@ class TranslatorApp:
                 self.completed_files = int(event.get("file_index") or self.completed_files)
             self.set_last_action("Arquivo ignorado após falha transitória repetida. Continuando.")
         elif phase == "suspects_found":
-            count = int(event.get("suspects_count") or 0)
-            self.suspect_count += count
+            untranslated = int(event.get("untranslated_count") or 0)
+            suspects = int(event.get("suspects_count") or 0)
+            retryable = int(event.get("retryable_count") or 0)
+            self.untranslated_count += untranslated
+            self.suspect_count += suspects
             self.update_problem_summary()
-            self.set_last_action(f"{count} textos suspeitos encontrados. Revisão automática iniciada.")
+            if retryable:
+                self.set_last_action(
+                    f"{untranslated} textos não traduzidos e {suspects} suspeitos encontrados. "
+                    "Revisão automática dos não traduzidos iniciada."
+                )
+            else:
+                self.set_last_action(
+                    f"{suspects} suspeitos encontrados. Eles serão reportados sem retry automático."
+                )
             self.add_problem_event(event)
         elif phase == "suspects_remaining":
-            count = int(event.get("suspects_count") or 0)
-            self.set_last_action(f"{count} suspeitos permaneceram após revisão automática.")
+            untranslated = int(event.get("untranslated_count") or 0)
+            suspects = int(event.get("suspects_count") or 0)
+            self.set_last_action(
+                f"{untranslated} não traduzidos e {suspects} suspeitos permaneceram após revisão automática."
+            )
             self.add_problem_event(event)
         elif phase == "suspects_resolved":
-            self.set_last_action("Revisão automática resolveu todos os suspeitos.")
+            self.set_last_action("Revisão automática resolveu os textos claramente não traduzidos.")
             self.add_problem_event(event)
         elif phase == "chunk_completed":
             self.chunk_status_var.set(f"{chunk_number} de {chunks_total} lotes")
@@ -1336,7 +1358,7 @@ class TranslatorApp:
         elif phase == "batch_split":
             lines.append("Ação: o lote foi dividido automaticamente para isolar o item problemático.")
         elif phase in {"selective_retry", "sync_selective_retry"}:
-            lines.append("Ação: as traduções válidas foram mantidas e os suspeitos restantes foram reportados.")
+            lines.append("Ação: as traduções válidas foram mantidas e as pendências foram reportadas.")
         if event.get("traceback"):
             lines.append("")
             lines.append(event.get("traceback"))

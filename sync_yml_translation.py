@@ -11,21 +11,19 @@ from retry_policy import (
     should_skip_file_after_recovery,
 )
 from translate_yml_ollama_v3 import (
-    UNTRANSLATED_RETRY_INSTRUCTION,
     attach_translation_line_counts,
     compact_log_text,
     deduplicate_entries,
     emit_error,
     emit_progress,
     extract_entries,
-    find_untranslated_suspects,
     find_value_span,
     has_utf8_bom,
     log_message,
     make_chunks,
     pt_count,
     read_text_preserve_bom,
-    save_untranslated_suspect_report,
+    review_untranslated_issues,
     sanitize_for_yaml_value,
     transform_header,
     transform_output_path,
@@ -312,86 +310,24 @@ def translate_entries_for_sync(
             unique_entries_total=len(unique_entries),
         )
 
-    suspects = find_untranslated_suspects(unique_entries, translations_by_index)
-    if suspects:
-        emit_progress(
-            progress_callback,
-            phase="suspects_found",
-            input_file=str(input_file),
-            suspects_count=len(suspects),
-        )
-        log_message(
-            f"  Revisão automática: {len(suspects)} textos parecem não ter sido traduzidos. Reenviando somente esses itens.",
-            log_callback,
-        )
-        suspect_entries = []
-        for suspect in suspects:
-            entry = dict(unique_entries[suspect["unique_index"]])
-            entry["_translation_id"] = suspect["unique_index"]
-            suspect_entries.append(entry)
-
-        try:
-            suspect_chunks = make_chunks(suspect_entries, max_chars=min(max_chars, 1500))
-            for chunk_number, chunk in enumerate(suspect_chunks, start=1):
-                log_message(
-                    f"  Revisão automática {chunk_number}/{len(suspect_chunks)}: "
-                    f"reenviando {pt_count(len(chunk), 'texto suspeito', 'textos suspeitos')}.",
-                    log_callback,
-                )
-                translated_chunk = translate_chunk_with_fallback(
-                    model=model,
-                    batch=chunk,
-                    temperature=temperature,
-                    num_ctx=num_ctx,
-                    retries=retries,
-                    debug_dir=debug_dir,
-                    strict_placeholders=strict_placeholders,
-                    glossary_text=glossary_text,
-                    retry_instruction=UNTRANSLATED_RETRY_INSTRUCTION,
-                    log_callback=log_callback,
-                    error_callback=error_callback,
-                    progress_callback=progress_callback,
-                    input_file=input_file,
-                    skip_failed_items=False,
-                    context_label=(
-                        f"revisão automática de sincronização {chunk_number}/{len(suspect_chunks)} "
-                        f"({pt_count(len(chunk), 'texto suspeito', 'textos suspeitos')})"
-                    ),
-                )
-                for item in translated_chunk:
-                    translations_by_index[int(item["id"])] = item
-        except Exception as e:
-            log_message(
-                f"  Revisão automática falhou. Mantendo traduções válidas anteriores. Motivo: {compact_log_text(e)}",
-                log_callback,
-            )
-            emit_error(
-                error_callback,
-                phase="sync_selective_retry",
-                message=str(e),
-                input_file=str(input_file),
-            )
-
-        remaining = find_untranslated_suspects(unique_entries, translations_by_index)
-        if remaining:
-            emit_progress(
-                progress_callback,
-                phase="suspects_remaining",
-                input_file=str(input_file),
-                suspects_count=len(remaining),
-            )
-            report_path = save_untranslated_suspect_report(debug_dir, input_file, remaining)
-            log_message(
-                f"  Revisão automática: {len(remaining)} suspeitos permaneceram. Relatório: {report_path}",
-                log_callback,
-            )
-        else:
-            emit_progress(
-                progress_callback,
-                phase="suspects_resolved",
-                input_file=str(input_file),
-                suspects_count=0,
-            )
+    review_untranslated_issues(
+        unique_entries=unique_entries,
+        translations_by_index=translations_by_index,
+        model=model,
+        max_chars=max_chars,
+        temperature=temperature,
+        num_ctx=num_ctx,
+        retries=retries,
+        debug_dir=debug_dir,
+        strict_placeholders=strict_placeholders,
+        glossary_text=glossary_text,
+        input_file=input_file,
+        log_callback=log_callback,
+        error_callback=error_callback,
+        progress_callback=progress_callback,
+        context_prefix="revisão automática de sincronização",
+        error_phase="sync_selective_retry",
+    )
 
     result = {}
     for entry_index, entry in enumerate(entries):
