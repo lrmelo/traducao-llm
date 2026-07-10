@@ -1240,7 +1240,10 @@ def main():
     parser.add_argument(
         "--target-language",
         default=DEFAULT_TARGET_LANGUAGE,
-        help=f"Idioma de saída. Padrão: {DEFAULT_TARGET_LANGUAGE}"
+        help=(
+            "Slot técnico de saída usado em pasta, arquivo e cabeçalho. "
+            f"Não muda o idioma do texto, que é português brasileiro. Padrão: {DEFAULT_TARGET_LANGUAGE}"
+        )
     )
     parser.add_argument("--max-chars", type=int, default=4000, help="Tamanho aproximado de cada lote em caracteres.")
     parser.add_argument("--temperature", type=float, default=0.0, help="Temperatura do modelo.")
@@ -1283,7 +1286,8 @@ def main():
 
     print("=== Tradução iniciada ===")
     print(f"Modelo: {args.model}")
-    print(f"Idioma técnico de saída: {args.target_language}")
+    print("Texto traduzido: português brasileiro")
+    print(f"Slot técnico de saída: {args.target_language}")
     print(f"Entrada: {input_path}")
     print(f"Saída: {output_root}")
     print(f"Debug: {debug_dir}")

@@ -595,7 +595,10 @@ def main():
     parser.add_argument(
         "--target-language",
         default=DEFAULT_TARGET_LANGUAGE,
-        help=f"Idioma tecnico usado nos arquivos traduzidos. Padrao: {DEFAULT_TARGET_LANGUAGE}",
+        help=(
+            "Slot tecnico usado em pasta, arquivo e cabecalho. "
+            f"Nao muda o idioma do texto, que e portugues brasileiro. Padrao: {DEFAULT_TARGET_LANGUAGE}"
+        ),
     )
     parser.add_argument("--max-chars", type=int, default=3000, help="Tamanho aproximado de cada lote em caracteres.")
     parser.add_argument("--temperature", type=float, default=0.0, help="Temperatura do modelo.")

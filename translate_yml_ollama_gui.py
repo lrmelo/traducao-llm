@@ -148,7 +148,7 @@ class TranslatorApp:
         )
 
         self.add_model_field(panel, 1, 0, "Modelo", self.model_var, width=22)
-        self.add_model_field(panel, 1, 2, "Idioma alvo", self.target_var, width=12)
+        self.add_model_field(panel, 1, 2, "Slot técnico", self.target_var, width=12)
         self.add_model_field(panel, 1, 4, "Max chars", self.max_chars_var, width=10)
         self.add_model_field(panel, 1, 6, "Temperatura", self.temperature_var, width=10)
         self.add_model_field(panel, 1, 8, "Num ctx", self.num_ctx_var, width=10)
@@ -160,6 +160,11 @@ class TranslatorApp:
             variable=self.strict_var,
         )
         self.strict_check.grid(row=3, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        ttk.Label(
+            panel,
+            text="O texto é traduzido para português. O slot técnico define pasta, arquivo e cabeçalho, por exemplo spanish.",
+            style="Muted.TLabel",
+        ).grid(row=4, column=0, columnspan=12, sticky="w", pady=(6, 0))
 
     def add_model_field(self, parent, row, col, label, variable, width=12):
         field = ttk.Frame(parent, style="Surface.TFrame")
@@ -649,7 +654,7 @@ class TranslatorApp:
         if not model:
             raise ValueError("Informe o modelo do Ollama.")
         if not target_language:
-            raise ValueError("Informe o idioma alvo.")
+            raise ValueError("Informe o slot técnico de saída.")
 
         try:
             glossary_text = read_optional_text_file(self.glossary_var.get().strip())
@@ -698,7 +703,7 @@ class TranslatorApp:
         if not model:
             raise ValueError("Informe o modelo do Ollama.")
         if not target_language:
-            raise ValueError("Informe o idioma alvo.")
+            raise ValueError("Informe o slot técnico de saída.")
 
         try:
             glossary_text = read_optional_text_file(self.glossary_var.get().strip())
@@ -748,7 +753,7 @@ class TranslatorApp:
         if not model:
             raise ValueError("Informe o modelo do Ollama.")
         if not target_language:
-            raise ValueError("Informe o idioma alvo.")
+            raise ValueError("Informe o slot técnico de saída.")
         if output_root == translated_root:
             raise ValueError("A saída reparada precisa ser diferente da tradução existente.")
 
@@ -862,7 +867,8 @@ class TranslatorApp:
             )
             self.queue_log("=== Tradução iniciada ===")
             self.queue_log(f"Modelo: {config['model']}")
-            self.queue_log(f"Idioma técnico de saída: {config['target_language']}")
+            self.queue_log("Texto traduzido: português brasileiro")
+            self.queue_log(f"Slot técnico de saída: {config['target_language']}")
             self.queue_log(f"Entrada: {input_path}")
             self.queue_log(f"Saída: {config['output_root']}")
             self.queue_log(f"Debug: {config['debug_dir']}")
@@ -956,7 +962,8 @@ class TranslatorApp:
 
             self.queue_log("=== Sincronização iniciada ===")
             self.queue_log(f"Modelo: {config['model']}")
-            self.queue_log(f"Idioma técnico de saída: {config['target_language']}")
+            self.queue_log("Texto traduzido: português brasileiro")
+            self.queue_log(f"Slot técnico de saída: {config['target_language']}")
             self.queue_log(f"Original atualizado: {config['original_root']}")
             self.queue_log(f"Tradução existente: {config['translated_root']}")
             self.queue_log(f"Saída sincronizada: {config['output_root']}")
@@ -1013,7 +1020,8 @@ class TranslatorApp:
 
             self.queue_log("=== Reparo de referências iniciado ===")
             self.queue_log(f"Modelo: {config['model']}")
-            self.queue_log(f"Idioma técnico de saída: {config['target_language']}")
+            self.queue_log("Texto retraduzido: português brasileiro")
+            self.queue_log(f"Slot técnico de saída: {config['target_language']}")
             self.queue_log(f"Original usado na tradução: {config['original_root']}")
             self.queue_log(f"Tradução existente: {config['translated_root']}")
             self.queue_log(f"Saída reparada: {config['output_root']}")

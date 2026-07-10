@@ -45,8 +45,10 @@ Na interface você pode configurar:
 - `Saída`: pasta onde os arquivos traduzidos serão criados.
 - `Debug`: pasta onde logs e respostas inválidas serão salvos.
 - `Modelo`: modelo do Ollama que será usado.
-- `Idioma alvo`: Traduz para portugues, mas pastas e algumas linhas podem estar com `spanish`, para usar o slot espanhol do CK3/AGOT, isso não significa que o texto será traduzido para espanhol, é apenas uma nomenclatura necessaria para a tradução funcionar.
+- `Slot técnico`: nome técnico usado nas pastas, arquivos e cabeçalhos dos `.yml`. O padrão é `spanish`.
 - `Glossário / guia de estilo`: arquivo `.txt` opcional com regras de tradução.
+
+Importante: o texto é traduzido para **português brasileiro**. O valor `spanish` não significa tradução para espanhol; ele só indica que os arquivos serão gerados no slot espanhol do CK3/AGOT, por exemplo pasta `spanish`, arquivo `_l_spanish.yml` e cabeçalho `l_spanish:`.
 
 ## Traduzir pelo terminal (opcional)
 
@@ -74,7 +76,7 @@ py .\translate_yml_ollama_v3.py --input .\entrada --output .\saida --model outro
 ## Parâmetros principais
 
 - `model`: modelo do Ollama.
-- `target-language`: idioma usado no nome da pasta, nome dos arquivos e cabeçalho dos `.yml`. O padrão é `spanish`.
+- `target-language`: slot técnico usado no nome da pasta, nome dos arquivos e cabeçalho dos `.yml`. O padrão é `spanish`. O texto continua sendo traduzido para português brasileiro.
 - `temperature`: criatividade do modelo. Para tradução técnica, use `0`.
 - `max-chars`: tamanho aproximado de cada lote enviado ao modelo. Se houver muitos erros, reduza.
 - `retries`: quantas vezes tentar novamente quando um lote falhar.
