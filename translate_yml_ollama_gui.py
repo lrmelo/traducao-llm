@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from retry_policy import is_transient_ollama_failure
+from repair_yml_key_refs import repair_translation_tree
 from sync_yml_translation import sync_translation_tree
 from translate_yml_ollama_v3 import (
     DEFAULT_MODEL,
@@ -48,6 +49,9 @@ class TranslatorApp:
         self.sync_original_var = tk.StringVar(value=str(self.base_dir / "entrada"))
         self.sync_translated_var = tk.StringVar(value=str(self.base_dir / "saida"))
         self.sync_output_var = tk.StringVar(value=str(self.base_dir / "saida_sincronizada"))
+        self.repair_original_var = tk.StringVar(value=str(self.base_dir / "entrada"))
+        self.repair_translated_var = tk.StringVar(value=str(self.base_dir / "saida"))
+        self.repair_output_var = tk.StringVar(value=str(self.base_dir / "saida_reparada"))
         self.model_var = tk.StringVar(value=DEFAULT_MODEL)
         self.target_var = tk.StringVar(value=DEFAULT_TARGET_LANGUAGE)
         self.max_chars_var = tk.StringVar(value="3000")
@@ -169,6 +173,7 @@ class TranslatorApp:
         notebook.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 18))
         self.build_translate_tab(notebook)
         self.build_sync_tab(notebook)
+        self.build_repair_tab(notebook)
         self.build_problem_tab(notebook)
         self.build_log_tab(notebook)
         self.build_error_tab(notebook)
@@ -288,6 +293,53 @@ class TranslatorApp:
         self.sync_tree.configure(yscrollcommand=sync_scroll.set)
         sync_scroll.grid(row=2, column=1, sticky="ns")
         notebook.add(sync_frame, text="Sincronizar")
+
+    def build_repair_tab(self, notebook):
+        repair_frame = ttk.Frame(notebook, padding=12)
+        repair_frame.columnconfigure(0, weight=1)
+
+        form = ttk.Frame(repair_frame, padding=12, style="Surface.TFrame")
+        form.grid(row=0, column=0, sticky="ew")
+        for col in range(6):
+            form.columnconfigure(col, weight=1)
+
+        ttk.Label(form, text="Original usado na tradução", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.add_sync_path_row(form, 1, self.repair_original_var, self.choose_repair_original, "Pasta original")
+
+        ttk.Label(form, text="Tradução existente", style="Section.TLabel").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.add_sync_path_row(form, 3, self.repair_translated_var, self.choose_repair_translated, "Pasta traduzida existente")
+
+        ttk.Label(form, text="Saída reparada", style="Section.TLabel").grid(row=4, column=0, sticky="w", pady=(10, 0))
+        self.add_sync_path_row(form, 5, self.repair_output_var, self.choose_repair_output, "Pasta de saída reparada")
+
+        actions = ttk.Frame(form, style="Surface.TFrame")
+        actions.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(10, 0))
+        actions.columnconfigure(0, weight=1)
+        ttk.Label(
+            actions,
+            text="Retraduz com IA apenas as linhas onde tokens técnicos foram alterados na tradução antiga.",
+            style="Surface.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        self.repair_start_button = ttk.Button(
+            actions,
+            text="Retraduzir problemas",
+            style="Primary.TButton",
+            command=self.start_repair,
+        )
+        self.repair_start_button.grid(row=0, column=1, sticky="e")
+        ttk.Button(actions, text="Abrir saída reparada", command=self.open_repair_output).grid(
+            row=0,
+            column=2,
+            sticky="e",
+            padx=(8, 0),
+        )
+
+        ttk.Label(
+            repair_frame,
+            text="O reparo preserva o restante da tradução, gera uma nova pasta de saída e salva um relatório em Debug.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="nw", pady=(10, 0))
+        notebook.add(repair_frame, text="Reparar")
 
     def build_problem_tab(self, notebook):
         problem_frame = ttk.Frame(notebook, padding=10)
@@ -482,6 +534,21 @@ class TranslatorApp:
         if path:
             self.sync_output_var.set(path)
 
+    def choose_repair_original(self):
+        path = filedialog.askdirectory(title="Selecionar pasta original usada na tradução")
+        if path:
+            self.repair_original_var.set(path)
+
+    def choose_repair_translated(self):
+        path = filedialog.askdirectory(title="Selecionar pasta traduzida existente")
+        if path:
+            self.repair_translated_var.set(path)
+
+    def choose_repair_output(self):
+        path = filedialog.askdirectory(title="Selecionar pasta de saída reparada")
+        if path:
+            self.repair_output_var.set(path)
+
     def choose_glossary(self):
         path = filedialog.askopenfilename(
             title="Selecionar glossário",
@@ -498,6 +565,9 @@ class TranslatorApp:
 
     def open_sync_output(self):
         self.open_folder(self.sync_output_var.get())
+
+    def open_repair_output(self):
+        self.open_folder(self.repair_output_var.get())
 
     def open_folder(self, path):
         target = Path(path).expanduser()
@@ -536,6 +606,23 @@ class TranslatorApp:
         self.set_controls_enabled(False)
         self.status_var.set("Preparando sincronização")
         self.worker = threading.Thread(target=self.sync_worker, args=(config,), daemon=True)
+        self.worker.start()
+
+    def start_repair(self):
+        if self.running:
+            return
+
+        try:
+            config = self.read_repair_config()
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+            return
+
+        self.clear_session()
+        self.running = True
+        self.set_controls_enabled(False)
+        self.status_var.set("Preparando reparo")
+        self.worker = threading.Thread(target=self.repair_worker, args=(config,), daemon=True)
         self.worker.start()
 
     def read_config(self):
@@ -634,6 +721,57 @@ class TranslatorApp:
             "strict_placeholders": self.strict_var.get(),
         }
 
+    def read_repair_config(self):
+        original_root = Path(self.repair_original_var.get()).expanduser().resolve()
+        translated_root = Path(self.repair_translated_var.get()).expanduser().resolve()
+        output_root = Path(self.repair_output_var.get()).expanduser().resolve()
+        debug_dir = Path(self.debug_var.get()).expanduser().resolve()
+
+        if not original_root.exists():
+            raise ValueError(f"Pasta original não encontrada:\n{original_root}")
+        if not translated_root.exists():
+            raise ValueError(f"Pasta traduzida existente não encontrada:\n{translated_root}")
+
+        try:
+            max_chars = int(self.max_chars_var.get())
+            num_ctx = int(self.num_ctx_var.get())
+            retries = int(self.retries_var.get())
+            temperature = float(self.temperature_var.get().replace(",", "."))
+        except ValueError as exc:
+            raise ValueError("Max chars, temperatura, num ctx e tentativas precisam ser números válidos.") from exc
+
+        if max_chars <= 0 or num_ctx <= 0 or retries <= 0:
+            raise ValueError("Max chars, num ctx e tentativas precisam ser maiores que zero.")
+
+        model = self.model_var.get().strip()
+        target_language = self.target_var.get().strip()
+        if not model:
+            raise ValueError("Informe o modelo do Ollama.")
+        if not target_language:
+            raise ValueError("Informe o idioma alvo.")
+        if output_root == translated_root:
+            raise ValueError("A saída reparada precisa ser diferente da tradução existente.")
+
+        try:
+            glossary_text = read_optional_text_file(self.glossary_var.get().strip())
+        except OSError as exc:
+            raise ValueError(str(exc)) from exc
+
+        return {
+            "original_root": original_root,
+            "translated_root": translated_root,
+            "output_root": output_root,
+            "debug_dir": debug_dir,
+            "glossary_path": self.glossary_var.get().strip(),
+            "glossary_text": glossary_text,
+            "model": model,
+            "target_language": target_language,
+            "max_chars": max_chars,
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "retries": retries,
+        }
+
     def clear_session(self):
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
@@ -683,6 +821,8 @@ class TranslatorApp:
         self.start_button.configure(state=state)
         if hasattr(self, "sync_start_button"):
             self.sync_start_button.configure(state=state)
+        if hasattr(self, "repair_start_button"):
+            self.repair_start_button.configure(state=state)
 
     def count_translatable_entries(self, files):
         total = 0
@@ -864,6 +1004,50 @@ class TranslatorApp:
             self.queue_error({"phase": "sincronizacao", "message": str(exc), "traceback": detail, "debug_path": ""})
             self.event_queue.put(("done", {"ok": False, "message": str(exc)}))
 
+    def repair_worker(self, config):
+        try:
+            self.current_debug_dir = config["debug_dir"]
+            self.error_log_path = self.current_debug_dir / "erros_gui.log"
+            self.current_debug_dir.mkdir(parents=True, exist_ok=True)
+            self.append_error_log("=== Reparo iniciado em " + self.timestamp() + " ===")
+
+            self.queue_log("=== Reparo de referências iniciado ===")
+            self.queue_log(f"Modelo: {config['model']}")
+            self.queue_log(f"Idioma técnico de saída: {config['target_language']}")
+            self.queue_log(f"Original usado na tradução: {config['original_root']}")
+            self.queue_log(f"Tradução existente: {config['translated_root']}")
+            self.queue_log(f"Saída reparada: {config['output_root']}")
+            self.queue_log(f"Debug: {config['debug_dir']}")
+            if config["glossary_text"]:
+                self.queue_log(f"Glossário: {config['glossary_path']}")
+
+            def log_callback(message):
+                self.queue_log(message)
+
+            def error_callback(event):
+                self.queue_error(event)
+
+            summary = repair_translation_tree(
+                original_root=config["original_root"],
+                translated_root=config["translated_root"],
+                output_root=config["output_root"],
+                model=config["model"],
+                target_language=config["target_language"],
+                max_chars=config["max_chars"],
+                temperature=config["temperature"],
+                num_ctx=config["num_ctx"],
+                retries=config["retries"],
+                debug_dir=config["debug_dir"],
+                glossary_text=config["glossary_text"],
+                log_callback=log_callback,
+                error_callback=error_callback,
+            )
+            self.event_queue.put(("done", {"ok": True, "repair_summary": summary}))
+        except Exception as exc:
+            detail = traceback.format_exc()
+            self.queue_error({"phase": "reparo", "message": str(exc), "traceback": detail, "debug_path": ""})
+            self.event_queue.put(("done", {"ok": False, "message": str(exc)}))
+
     def queue_log(self, message):
         self.event_queue.put(("log", {"message": message}))
 
@@ -953,6 +1137,18 @@ class TranslatorApp:
                         f"reaproveitados={summary.get('unchanged_files', 0)} | "
                         f"obsoletos reportados={summary.get('obsolete_files', 0)} | "
                         f"falhas={summary.get('failed_files', 0)}"
+                    )
+                if payload.get("repair_summary"):
+                    repair_summary = payload.get("repair_summary") or {}
+                    self.append_log(
+                        "\nResumo do reparo: "
+                        f"arquivos verificados={repair_summary.get('files_checked', 0)} | "
+                        f"arquivos corrigidos={repair_summary.get('files_repaired', 0)} | "
+                        f"detectadas={repair_summary.get('lines_detected', 0)} | "
+                        f"retraduzidas={repair_summary.get('lines_retranslated', 0)} | "
+                        f"fallback={repair_summary.get('fallback_repairs', 0)} | "
+                        f"revisar={repair_summary.get('lines_needing_review', 0)} | "
+                        f"relatório={repair_summary.get('report_path', '')}"
                     )
                 self.append_log("\n=== Concluído com falhas ===" if failed_count else "\n=== Concluído ===")
             else:
@@ -1396,6 +1592,7 @@ class TranslatorApp:
             "sync_selective_retry": "Revisão automática",
             "processo": "Processo",
             "sincronizacao": "Sincronização",
+            "reparo": "Reparo",
         }
         return labels.get(phase, phase or "Erro")
 

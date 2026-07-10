@@ -10,6 +10,7 @@ Ela foi pensada principalmente para arquivos de localização de jogos e mods, c
 - Mantém a mesma estrutura de pastas na saída.
 - Mostra porcentagem de tradução, log e erros em uma interface gráfica.
 - Reaproveita traduções existentes ao sincronizar uma tradução antiga com um original atualizado.
+- Protege placeholders, comandos do jogo e referências internas de chaves dentro do texto, como `event_key.0001.desc:0`.
 - Gera relatórios de debug quando o modelo retorna algo inválido ou suspeito.
 
 ## Requisitos
@@ -100,12 +101,27 @@ O sincronizador:
 
 Importante: a sincronização gera uma nova pasta de saída. Ela não sobrescreve a tradução antiga.
 
+## Reparar traduções antigas
+
+Use a aba `Reparar` quando você já traduziu arquivos antes desta proteção de referências internas de chaves.
+
+Ela compara:
+
+- `Original usado na tradução`;
+- `Tradução existente`;
+- `Saída reparada`.
+
+O reparo identifica linhas onde placeholders, comandos do jogo ou referências internas como `event_key.0001.desc:0` foram alterados na tradução antiga. Depois ele retraduz somente essas linhas com a IA usando as regras novas, preservando o restante da tradução.
+
+Se a IA ainda falhar em uma linha isolada, o reparo tenta um ajuste mecânico como fallback e marca essa linha no relatório para revisão. O relatório fica na pasta `Debug`.
+
 ## Onde ver erros e relatórios
 
 Por padrão, os arquivos ficam em `.ollama_debug`:
 
 - `erros_gui.log`: erros registrados pela interface.
 - `linhas_problematicas_ignoradas.txt`: linhas que falharam após todos os retries e foram mantidas no original. Quando houver uma resposta inválida útil para diagnóstico, a última resposta do modelo é anexada nesse relatório.
+- `reparo_referencias_chaves.txt`: linhas retraduzidas ou marcadas para revisão pelo reparo.
 - `suspeitos_nao_traduzidos_*.txt`: textos que podem ter voltado sem tradução.
 - `arquivos_traduzidos_obsoletos.txt`: arquivos traduzidos que não existem mais no original atualizado.
 

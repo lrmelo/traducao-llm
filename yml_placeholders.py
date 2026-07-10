@@ -6,14 +6,24 @@ from collections import Counter
 # Cobre padroes comuns de arquivos de localizacao Paradox/CK3:
 # [culture|E], [ROOT.Char.GetName], [GetGeographicalRegion('world_india').GetName]
 # $variable$, #bold, #weak, #!, @icon!, \n, \t, {0}, {VALUE}
+# referencias internas a chaves de localizacao, como event_key:0 ou agot.event.0001.t:0
+LOCALIZATION_KEY_REF_PATTERN = (
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:[A-Za-z_][A-Za-z0-9_.-]*[_\.][A-Za-z0-9_.-]*):\d+"
+    r"(?![A-Za-z0-9_.-])"
+)
+LOCALIZATION_KEY_REF_RE = re.compile(LOCALIZATION_KEY_REF_PATTERN)
+
 PROTECTED_TOKEN_RE = re.compile(
     r"""
     (\[[^\[\]\r\n]+\])      |  # [qualquer_coisa_sem_quebra]
     (\$[^$\r\n]+\$)          |  # $variavel$
     (@[A-Za-z0-9_]+!)         |  # @icon!
-    (\#[A-Za-z0-9_]+|\#!)    |  # #bold, #weak, #P, #!, etc.
+    (\#[A-Za-z0-9_]+(?::\d+)?|\#!) |  # #bold, #indent_newline:2, #P, #!, etc.
     (\\[nrt])                 |  # \n, \r, \t literais
-    (\{[^{}\r\n]+\})            # {0}, {VALUE}, {qualquer_coisa}
+    (\{[^{}\r\n]+\})          |  # {0}, {VALUE}, {qualquer_coisa}
+    (?<![A-Za-z0-9_.-])(?:[A-Za-z_][A-Za-z0-9_.-]*[_\.][A-Za-z0-9_.-]*):\d+(?![A-Za-z0-9_.-])
+                                  # chave_de_localizacao:0 ou namespace.key:1 dentro do texto
     """,
     re.VERBOSE,
 )
@@ -149,6 +159,10 @@ def unprotect_text(masked_translation: str, tokens, source_masked_text: str = ""
 
 def protected_token_list(text: str):
     return [match.group(0) for match in PROTECTED_TOKEN_RE.finditer(text)]
+
+
+def localization_key_refs(text: str):
+    return [match.group(0) for match in LOCALIZATION_KEY_REF_RE.finditer(text)]
 
 
 def validate_protected_tokens(original_text: str, translated_text: str):
